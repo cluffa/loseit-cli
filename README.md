@@ -74,6 +74,7 @@ loseit edit bread --food "whole wheat bread" --date yesterday   # swap food, kee
 loseit delete cookies --date yesterday           # or --all [--meal dinner]
 loseit copy --from yesterday --meal breakfast    # repeat a meal today
 loseit recent [QUERY] / search QUERY / food ID / weight [--days N]
+loseit food-backup ID / food-edit ID --set protein_g=0 / food-restore FILE   # food backups + editing (edit backs up first; the web service currently rejects food saves — see SKILL.md)
 loseit recipes / recipe REF / recipe-create NAME "INGREDIENT"...   # recipes; create auto-picks an icon
 loseit recipe-icon REF [ICON] / icons [QUERY]    # set a recipe's icon; browse the icon vocabulary
 ```

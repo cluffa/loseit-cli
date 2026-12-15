@@ -59,6 +59,9 @@ loseit copy --from yesterday --meal breakfast   # repeat a meal today
 - `loseit search "greek yogurt"` returns results with a default `serving` and `calories`.
 - `loseit recent chicken` lists the user's own foods, with the last amount and calories.
 - `loseit food <id>` shows every serving size and the full nutrients.
+- `loseit food-backup <id>` dumps a food's full stored object to `~/.config/loseit/food-backups/` (faithful JSON; the safety net for food edits).
+- `loseit food-edit <id> --set NAME=VALUE ... [--add-serving "AMOUNT UNIT" ...]` edits a food's stored nutrients (per base serving) or serving sizes, backing the food up first and verifying what the server stored. Nutrient names: `calories`, `fat_g`, `saturated_fat_g`, `cholesterol_mg`, `sodium_mg`, `carbs_g`, `fiber_g`, `sugar_g`, `protein_g`. A food whose nutrient map lacks a key shows that nutrient blank in the app — setting it (even to 0) is the fix for sparse entries. **Caveat:** LoseIt's web service has no food-save method (verified 2026-12-15; the phone app edits foods through a different API), so `food-edit`/`food-restore` currently fail at the save step with that explanation — the backup is still written.
+- `loseit food-restore <backup file>` writes a backup back (the current state is backed up first).
 - `loseit weight [--days N]` lists weigh-ins.
 - Ids from `recent` or `search` output work as 8-character prefixes everywhere.
 
