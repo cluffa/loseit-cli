@@ -40,6 +40,11 @@ Quick reference (JSON output when piped; dates: today|yesterday|tomorrow|±N|YYY
   loseit recent [QUERY]                 your foods, most recent first
   loseit search QUERY                   foods with default serving + calories
   loseit food ID                        a food's serving sizes and nutrition
+  loseit food-backup ID                 dump a food's full object to ~/.config/loseit/food-backups/
+  loseit food-edit ID --set protein_g=0 [--add-serving "1 Fluid ounce"]
+                                        edit a food's nutrients/servings (backs up first;
+                                        the web service currently rejects food saves)
+  loseit food-restore FILE              write a food backup back (backs up current state first)
   loseit recipes [QUERY] [--all]        your recipes, current versions (--all: every version)
   loseit recipe REF [--all]             one recipe: ingredients, instructions, nutrition
   loseit recipe-create NAME --servings N [--instructions "..."] [--icon ICON | --no-icon]
@@ -436,6 +441,74 @@ def food(food_id: str, as_json: bool):
         ["Amount", "Unit", "Calories"],
         [[f"{s['amount']:g}", s["unit"], f"{s['calories']:g}"] for s in d["servings"]],
         title=d["name"] + (f" ({d['brand']})" if d["brand"] else "")))
+
+
+@main.command("food-backup")
+@click.argument("food_id")
+@json_option
+@cli_error_handler
+def food_backup(food_id: str, as_json: bool):
+    """Back up a food's full stored object (JSON in ~/.config/loseit/food-backups/)."""
+    from loseit.client.api import LoseItAPI
+
+    result = LoseItAPI().backup_food(food_id)
+    emit(result, as_json, lambda d: click.echo(f"Backed up {d['name']} → {d['backup']}"))
+
+
+@main.command("food-edit")
+@click.argument("food_id")
+@click.option("--set", "nutrients", multiple=True, metavar="NAME=VALUE",
+              help="Nutrient per base serving, e.g. --set protein_g=0 (repeatable). "
+                   "Names: calories, fat_g, saturated_fat_g, cholesterol_mg, sodium_mg, "
+                   "carbs_g, fiber_g, sugar_g, protein_g")
+@click.option("--add-serving", "servings", multiple=True, metavar="'AMOUNT UNIT'",
+              help="Add a serving size, e.g. --add-serving '1 Fluid ounce' (repeatable)")
+@json_option
+@cli_error_handler
+def food_edit(food_id: str, nutrients: tuple[str, ...], servings: tuple[str, ...],
+              as_json: bool):
+    """Edit a food's stored nutrients / serving sizes (backs the food up first).
+
+    Note: LoseIt's web service currently rejects food saves (it has no
+    saveFood method — the app edits foods through a different API), so the
+    edit fails with that explanation after the backup is written.
+    """
+    from loseit.client.api import LoseItAPI
+
+    parsed: dict[str, float] = {}
+    for item in nutrients:
+        name, sep, value = item.partition("=")
+        if not sep:
+            raise ValueError(f"--set expects NAME=VALUE, got {item!r}")
+        parsed[name.strip()] = float(value)
+    added: list[tuple[float, str]] = []
+    for item in servings:
+        amount, _, unit = item.strip().partition(" ")
+        if not unit:
+            raise ValueError(f"--add-serving expects 'AMOUNT UNIT', got {item!r}")
+        added.append((float(amount), unit))
+    result = LoseItAPI().edit_food(food_id, nutrients=parsed, add_servings=added)
+
+    def human(d):
+        click.echo(f"{d['after']['name']}: nutrient keys "
+                   f"{d['nutrient_keys_before']} → {d['nutrient_keys_after']}")
+        click.echo(f"Backup: {d['backup']}")
+
+    emit(result, as_json, human)
+
+
+@main.command("food-restore")
+@click.argument("backup_file")
+@json_option
+@cli_error_handler
+def food_restore(backup_file: str, as_json: bool):
+    """Write a food backup file back to LoseIt (current state is backed up first)."""
+    from loseit.client.api import LoseItAPI
+
+    result = LoseItAPI().restore_food(backup_file)
+    emit(result, as_json, lambda d: click.echo(
+        f"Restored {d['after']['name']} from {d['restored_from']} "
+        f"(safety backup: {d['safety_backup']})"))
 
 
 @main.command()

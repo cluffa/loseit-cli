@@ -18,7 +18,8 @@ from datetime import date, datetime, time, timedelta, timezone
 import httpx
 
 from .gwt_schema import (
-    GEnum, GObject, RequestEncoder, ResponseDecoder, RpcCall, box, load_schema,
+    GEnum, GObject, RequestEncoder, ResponseDecoder, RpcCall, box, data_to_gobject,
+    gobject_to_data, load_schema,
 )
 from .parse import Item, default_meal, normalize_words, parse_item, query_variants
 from .recent import REFRESH_DAYS, RecentFoods, _match_score, rank_search_results
@@ -692,6 +693,186 @@ class LoseItAPI:
             raise LookupError(f"No recent or searched food with id prefix {text!r}; "
                               "use the full 32-char id")
         raise LookupError(f"Food id prefix {text!r} is ambiguous: {', '.join(matches)}")
+
+    # food editing (backups + the saveFood write path)
+    def _food_backup_dir(self):
+        from pathlib import Path
+        from . import session as session_mod  # read at call time (tests patch it)
+        return Path(session_mod.SESSION_DIR) / "food-backups"
+
+    def backup_food(self, food_id: str) -> dict:
+        """Dump a food's full getFood object to the food-backups directory.
+
+        Written before every edit (and available standalone) so any change
+        can be rolled back with restore_food. The JSON is a faithful
+        serialization of the decoded object (gwt_schema.gobject_to_data):
+        types, signatures and boxed values are all preserved.
+        """
+        food_id = self.resolve_food_id(food_id)
+        food = self._food(food_id)
+        if food is None:
+            raise LookupError(f"No food found for id {food_id}")
+        directory = self._food_backup_dir()
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            directory.chmod(0o700)
+        except OSError:
+            pass
+        now = datetime.now(timezone.utc)
+        stamp = now.strftime("%Y%m%dT%H%M%S") + f"{now.microsecond // 1000:03d}Z"
+        path = directory / f"{food_id[:8]}-{stamp}.json"
+        n = 2
+        while path.exists():   # rapid successive backups must not collide
+            path = directory / f"{food_id[:8]}-{stamp}-{n}.json"
+            n += 1
+        payload = {"food_id": food_id,
+                   "backed_up_at": datetime.now(timezone.utc).isoformat(),
+                   "food": gobject_to_data(food)}
+        path.write_text(json.dumps(payload, indent=1))
+        path.chmod(0o600)
+        return {"food_id": food_id, "backup": str(path), "name": food.fields[0].fields[3]}
+
+    @staticmethod
+    def _synthesized_ser(ops):
+        """The serializer layout a deserializer implies: numbers are written
+        generically ('n') and arrays as counted repeats. This reproduces the
+        extracted `ser` of the model types that have one (FoodIdentifier,
+        FoodNutrients, FoodServingSize, HashMap, ...), so it can stand in for
+        the types the web client only ever reads — FoodForFoodDatabase and
+        its serving-size array — which ship with no serializer at all."""
+        out = []
+        for op in ops or []:
+            if isinstance(op, list):
+                out.append(["rep", LoseItAPI._synthesized_ser(op[1])])
+            elif op in ("i", "d"):
+                out.append("n")
+            else:
+                out.append(op)
+        return out
+
+    def _prepare_food_save(self) -> None:
+        """Register saveFood(token, FoodForFoodDatabase) in the in-memory
+        schema (the web JS never calls it, so the extractor never sees it),
+        synthesizing the missing serializers. In-memory only: the on-disk
+        schema cache is untouched."""
+        types = self.schema["types"]
+        food_sig = self.sig("FoodForFoodDatabase")
+        if types[food_sig].get("ser") is None:
+            types[food_sig]["ser"] = self._synthesized_ser(types[food_sig]["de"])
+        sizes_sig = self.sig("[Lcom.loseit.core.client.model.FoodServingSize;")
+        if types[sizes_sig].get("ser") is None:
+            types[sizes_sig]["ser"] = self._synthesized_ser(types[sizes_sig]["de"])
+        overload = [self.sig("ServiceRequestToken"), food_sig]
+        if overload not in self.schema["methods"].get("saveFood", []):
+            self.schema["methods"].setdefault("saveFood", []).append(overload)
+
+    def save_food(self, food: GObject) -> None:
+        """Write a FoodForFoodDatabase back to LoseIt — the save behind the
+        app's Edit button.
+
+        Verified live 2026-12-15: the web service has no such method. The
+        server answers "Could not locate requested method 'saveFood' in
+        interface LoseItRemoteService" (the phone app edits foods through
+        a different API), which call() surfaces as an
+        IncompatibleRemoteServiceException; that rejection is translated
+        below. The call is still attempted — if LoseIt ever adds the
+        method, edits start working — and nothing is written when it
+        fails."""
+        self._prepare_food_save()
+        try:
+            self.call("saveFood", self.token(), food)
+        except LoseItError as e:
+            if "IncompatibleRemoteServiceException" in str(e):
+                raise LoseItError(
+                    "LoseIt can't save foods through the web service: its "
+                    "LoseItRemoteService has no saveFood method (verified "
+                    "2026-12-15; the app edits foods via a different API). "
+                    "The food was not changed.") from e
+            raise
+
+    @staticmethod
+    def _nutrient_map(food: GObject) -> dict[int, float]:
+        """The food's stored nutrient values, by FoodMeasurement ordinal."""
+        return {k.ordinal: float(v) for k, v in food.fields[1].fields[2].fields}
+
+    def edit_food(self, food_id: str, nutrients: dict[str, float] | None = None,
+                  add_servings: list[tuple[float, str]] | None = None) -> dict:
+        """Edit a food's stored nutrients and/or serving sizes.
+
+        A full backup is written first (see backup_food); after saving, the
+        food is re-fetched and the requested nutrients verified against what
+        the server stored. Nutrient values are per the food's base serving
+        (the basis getFood reports; `loseit food` scales them to the
+        default serving)."""
+        nutrients = dict(nutrients or {})
+        unknown = [n for n in nutrients if n not in _NUTRIENTS]
+        if unknown:
+            raise ValueError(f"Unknown nutrients: {', '.join(sorted(unknown))} "
+                             f"(known: {', '.join(sorted(_NUTRIENTS))})")
+        if not nutrients and not add_servings:
+            raise ValueError("Nothing to edit: pass at least one nutrient or serving")
+        food_id = self.resolve_food_id(food_id)
+        backup = self.backup_food(food_id)
+        original = self._food(food_id)
+        before = summarize_food(original)
+        before_keys = sorted(self._nutrient_map(original))
+        edited = copy.deepcopy(original)
+        if nutrients:
+            pairs = edited.fields[1].fields[2].fields
+            positions = {k.ordinal: i for i, (k, _) in enumerate(pairs)}
+            double_sig = self.sig("java.lang.Double")
+            for name, value in nutrients.items():
+                ordinal = _NUTRIENTS[name]
+                if ordinal in positions:
+                    key, old = pairs[positions[ordinal]]
+                    pairs[positions[ordinal]] = (
+                        key, box(float(value), getattr(old, "signature", double_sig)))
+                else:
+                    pairs.append((GEnum("FoodMeasurement", ordinal,
+                                        self.sig("FoodMeasurement")),
+                                  box(float(value), double_sig)))
+        for amount, unit in add_servings or []:
+            size = GObject("FoodServingSize",
+                           [1.0, False,
+                            GEnum("FoodMeasure", find_measure(unit), self.sig("FoodMeasure")),
+                            1.0, float(amount), float(amount)],
+                           self.sig("FoodServingSize"))
+            edited.fields[2].fields[0].append(size)
+        self.save_food(edited)
+        self._foods[food_id] = None
+        stored = self._food(food_id)
+        if stored is None:
+            raise LoseItError("saveFood was accepted but the food can't be re-fetched")
+        after_map = self._nutrient_map(stored)
+        for name, value in nutrients.items():
+            if abs(after_map.get(_NUTRIENTS[name], float("nan")) - float(value)) > 1e-9:
+                raise LoseItError(f"Nutrient {name} did not persist "
+                                  f"(stored {after_map.get(_NUTRIENTS[name])!r}, "
+                                  f"wanted {value!r})")
+        return {"food_id": food_id, "backup": backup["backup"],
+                "nutrient_keys_before": before_keys,
+                "nutrient_keys_after": sorted(after_map),
+                "before": before, "after": summarize_food(stored)}
+
+    def restore_food(self, backup_path: str) -> dict:
+        """Write a backup file (from backup_food / edit_food) back to LoseIt.
+
+        The food's current state is backed up first, so a restore can
+        itself be undone with another restore."""
+        from pathlib import Path
+        payload = json.loads(Path(backup_path).read_text())
+        food = data_to_gobject(payload["food"])
+        food_id = key_to_hex(food.fields[0].fields[9])
+        safety = self.backup_food(food_id)
+        self.save_food(food)
+        self._foods[food_id] = None
+        stored = self._food(food_id)
+        if stored is None:
+            raise LoseItError("Restore was accepted but the food can't be re-fetched")
+        if self._nutrient_map(stored) != self._nutrient_map(food):
+            raise LoseItError("Restore did not persist (nutrient map differs after re-fetch)")
+        return {"food_id": food_id, "restored_from": str(backup_path),
+                "safety_backup": safety["backup"], "after": summarize_food(stored)}
 
     # recipes
     def _recipes_raw(self) -> list:

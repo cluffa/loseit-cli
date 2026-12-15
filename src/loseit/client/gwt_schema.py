@@ -372,6 +372,48 @@ def short_name(sig: str) -> str:
     return sig.split("/")[0].split(".")[-1]
 
 
+def gobject_to_data(value):
+    """Serialize a decoded GWT value to plain JSON-able data, faithfully.
+
+    Types and signatures are preserved ($obj/$enum/$box/$tuple markers) so
+    `data_to_gobject` rebuilds a value the request encoder accepts — this
+    is what food backups are made of. Plain primitives pass through.
+    """
+    if isinstance(value, GObject):
+        return {"$obj": value.type, "sig": value.signature,
+                "init": [gobject_to_data(v) for v in value.init],
+                "fields": [gobject_to_data(v) for v in value.fields]}
+    if isinstance(value, GEnum):
+        return {"$enum": value.type, "ordinal": value.ordinal, "sig": value.signature}
+    if isinstance(value, _Boxed):
+        return {"$box": value.signature, "value": value.__class__.__mro__[2](value)}
+    if isinstance(value, tuple):
+        return {"$tuple": [gobject_to_data(v) for v in value]}
+    if isinstance(value, list):
+        return [gobject_to_data(v) for v in value]
+    return value
+
+
+def data_to_gobject(data):
+    """Rebuild a decoded GWT value from `gobject_to_data` output."""
+    if isinstance(data, dict):
+        if "$obj" in data:
+            obj = GObject(data["$obj"], [data_to_gobject(v) for v in data["fields"]],
+                          data["sig"])
+            obj.init = [data_to_gobject(v) for v in data["init"]]
+            return obj
+        if "$enum" in data:
+            return GEnum(data["$enum"], data["ordinal"], data["sig"])
+        if "$box" in data:
+            return box(data["value"], data["$box"])
+        if "$tuple" in data:
+            return tuple(data_to_gobject(v) for v in data["$tuple"])
+        raise ValueError(f"Unknown serialized GWT value: {data!r}")
+    if isinstance(data, list):
+        return [data_to_gobject(v) for v in data]
+    return data
+
+
 # Types whose single list field is the whole content
 _COLLECTIONS = {"ArrayList", "LinkedList", "HashSet", "LinkedHashSet", "TreeSet",
                 "HashMap", "LinkedHashMap", "TreeMap", "Arrays$ArrayList"}
