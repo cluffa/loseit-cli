@@ -7,7 +7,7 @@ description: Log foods and check calories in the user's Lose It! (LoseIt.com) fo
 
 The `loseit` CLI reads and writes the user's Lose It! diary. When it's piped, output is JSON. Errors go to stderr as `{"error": {"type", "message"}}` with these exit codes: 2 invalid, 3 not logged in, 4 not found or ambiguous, 5 rejected by LoseIt, 6 network. Dates are `today|yesterday|tomorrow|±N|YYYY-MM-DD`.
 
-**Setup check:** if a command exits 3, the session is missing or expired (logins last 14 days). Ask the user to run `loseit login` in a terminal, which opens a browser window. On a headless machine use `loseit login --password` (LOSEIT_EMAIL/LOSEIT_PASSWORD) or `loseit login --cookies FILE`. Never guess or look for their password.
+**Setup check:** if a command exits 3, the session is missing or expired (logins last 14 days; there is no refresh token). Log in with `loseit login --password`, which reads LOSEIT_EMAIL/LOSEIT_PASSWORD from the environment (or prompts in a terminal) and talks to the same login API as the mobile app. The session is cached at `~/.config/loseit/mobile-session.json`. Never guess or look for their password.
 
 ## Logging
 
@@ -56,11 +56,11 @@ loseit copy --from yesterday --meal breakfast   # repeat a meal today
 ## Looking things up
 
 - `loseit status [--date D]` shows the day's totals; `loseit summary [--date D]` adds the entries with their ids.
-- `loseit search "greek yogurt"` returns results with a default `serving` and `calories`.
+- `loseit search "greek yogurt"` returns results with a default `serving` and `calories`. Search is local-first: the downloaded snapshot answers when it has a strong match; `--live` forces a merge with the live database search.
 - `loseit recent chicken` lists the user's own foods, with the last amount and calories.
 - `loseit food <id>` shows every serving size and the full nutrients.
 - `loseit food-backup <id>` dumps a food's full stored object to `~/.config/loseit/food-backups/` (faithful JSON; the safety net for food edits).
-- `loseit food-edit <id> --set NAME=VALUE ... [--add-serving "AMOUNT UNIT" ...]` edits a food's stored nutrients (per base serving) or serving sizes, backing the food up first and verifying what the server stored. Nutrient names: `calories`, `fat_g`, `saturated_fat_g`, `cholesterol_mg`, `sodium_mg`, `carbs_g`, `fiber_g`, `sugar_g`, `protein_g`. A food whose nutrient map lacks a key shows that nutrient blank in the app — setting it (even to 0) is the fix for sparse entries. **Caveat:** LoseIt's web service has no food-save method (verified 2026-12-15; the phone app edits foods through a different API), so `food-edit`/`food-restore` currently fail at the save step with that explanation — the backup is still written.
+- `loseit food-edit <id> --set NAME=VALUE ... [--add-serving "AMOUNT UNIT" ...]` edits a food's stored nutrients (per base serving) or serving sizes, backing the food up first and verifying what the server stored. Nutrient names: `calories`, `fat_g`, `saturated_fat_g`, `cholesterol_mg`, `sodium_mg`, `carbs_g`, `fiber_g`, `sugar_g`, `protein_g`. A food whose nutrient map lacks a key shows that nutrient blank in the app — setting it (even to 0) is the fix for sparse entries. Food edits write through the same mobile sync API the app uses and are verified against the server afterwards.
 - `loseit food-restore <backup file>` writes a backup back (the current state is backed up first).
 - `loseit weight [--days N]` lists weigh-ins.
 - Ids from `recent` or `search` output work as 8-character prefixes everywhere.
@@ -69,7 +69,7 @@ loseit copy --from yesterday --meal breakfast   # repeat a meal today
 
 - `loseit recipes [QUERY]` lists the user's recipes with servings, calories per serving, `current` and `created`; each has a `recipe_id` (which is also its food id). LoseIt keeps every version of a recipe on the server (each edit saves a new object), but like the app, the list defaults to current versions only. `--all` includes superseded/retired versions.
 - `loseit recipe REF` shows one recipe (ingredients with amounts, instructions, per-serving nutrients). REF is a recipe name (best match among current versions; ambiguous names error and list candidates) or a recipe id prefix — an id reaches any version, including retired ones (shown with `current: false`). A name that matches only retired versions errors and suggests `--all`, which resolves across all versions with current preferred.
-- `loseit recipe-create "NAME" --servings N [--instructions "..."] "INGREDIENT" ...` creates a recipe. Ingredients use the same text format and resolution as `log` items. New recipes are counted in Servings. An icon is auto-picked from the name (database foods with similar names vote for their category) and set when the evidence is solid; `--icon ICON` forces one, `--no-icon` skips. The result's `icon` entry reports what was set or suggested.
+- `loseit recipe-create "NAME" --servings N [--instructions "..."] "INGREDIENT" ...` creates a recipe. Ingredients use the same text format and resolution as `log` items. New recipes are counted in Servings. An icon is auto-picked from the name (database foods with similar names vote for their category) and set when the evidence is solid; `--icon ICON` forces one, `--no-icon` skips. The result's `icon` entry is the effective icon; `icon_pick` reports how it was chosen (`explicit`/`auto` + confidence).
 - Recipe icons: a recipe's icon is its category, stored in two places that must agree (the result's `icon` field shows the effective one; empty means the default). `loseit icons [QUERY]` lists the icon vocabulary with fuzzy filtering (offline). `loseit recipe-icon REF [ICON]` sets it — without ICON it auto-picks from the recipe's name and shows the pick first; an ICON outside the vocabulary errors with close matches.
 - `loseit recipe-delete REF` deletes a recipe (no confirmation, like `delete`). Same resolution as `recipe`: current versions first, `--all` for retired-only names — a delete never silently picks a superseded version over a current one.
 - Logging a recipe: `loseit log <recipe food id> --servings 1` (or `--amount 40 --unit g` for gram-counted recipes). Recipe foods have no database entry of their own; the CLI sizes them from the recipe. Name resolution may prefer a same-named regular food from recents/search, so the id form is the reliable one.
@@ -77,4 +77,5 @@ loseit copy --from yesterday --meal breakfast   # repeat a meal today
 ## Caveats
 
 - LoseIt's food database includes user-entered errors (for example "2 slices = 90 cal" filed as 1 slice). If a number looks off, check `alternatives` or ask the user.
-- Exercise, weight logging and custom foods aren't supported yet.
+- Exercise logging isn't supported (exercise entries are read-only; they arrive via device sync). Weight logging (`loseit weight --set/--delete`), custom foods (`loseit food-create`), barcode lookup (`loseit barcode`) and free-text parsing (`loseit nl "2 eggs and a cup of milk"`) are supported.
+- If a write fails saying the account changed in the app or on another device, that's a sync conflict: the CLI refreshed its snapshot rather than overwrite the newer state. Just re-run the command.

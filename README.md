@@ -13,15 +13,15 @@ $ loseit log "dinner: 6 oz grilled salmon" "dinner: 1 cup brown rice" "snacks: 1
 
 It can log, edit, swap, move, copy and delete foods; show a day's budget, burn target, deficit and macros; search the food database (results include calories); and list weigh-ins. When piped, output is JSON with structured errors and exit codes.
 
-> Built with AI assistance (Claude Code). It is unofficial and uses LoseIt's private web API, which can change without notice.
+> Built with AI assistance (Claude Code). It is unofficial and uses the same private API as LoseIt's mobile app, which can change without notice.
 
 ## Install
 
-You need Python 3.10+, [uv](https://docs.astral.sh/uv/) and Google Chrome (used for the one-time login window).
+You need Python 3.10+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv tool install git+https://github.com/cluffa/loseit-cli
-loseit login              # log in through the pop-up Chrome window; the session is saved locally
+LOSEIT_EMAIL=you@example.com LOSEIT_PASSWORD=... loseit login --password
 loseit status
 ```
 
@@ -46,21 +46,20 @@ Install the loseit CLI and its agent skill:
 2. Run: loseit skill install
    (Codex: loseit skill install --agent codex; other agents: loseit skill install --dir <their skills dir>)
 3. Run: loseit status
-   If it exits with code 3 (not logged in), tell me to run `loseit login` myself in a terminal,
-   since it opens a browser window, then run `loseit status` again.
+   If it exits with code 3 (not logged in), run `loseit login --password` with my
+   LOSEIT_EMAIL/LOSEIT_PASSWORD environment variables set, then run `loseit status` again.
 4. Read the installed SKILL.md and confirm you're ready to log food for me.
 ```
 
 The skill teaches the agent the workflow: log everything in one call, pass calorie hints, read `notes` and `alternatives`, and fix mistakes with `edit --food`. It ships with the CLI. `loseit skill` prints it, and `loseit skill install` writes it to `~/.claude/skills/loseit/SKILL.md`.
 
-For an agent on another machine (headless), run `loseit login --export` where you're logged in, then on the other machine set `LOSEIT_SESSION=<that string>` or run `loseit login --import -`.
+On a headless machine, log in directly:
 
-On a headless machine you can also log in directly:
+- `LOSEIT_EMAIL=... LOSEIT_PASSWORD=... loseit login --password` logs in over HTTP against the mobile app's login API, with no browser. In a terminal it prompts for anything missing. It never takes the password as an argument. The session is cached at `~/.config/loseit/mobile-session.json` (mode 0600).
 
-- `LOSEIT_EMAIL=... LOSEIT_PASSWORD=... loseit login --password` logs in over HTTP, with no browser. In a terminal it prompts for anything missing. It never takes the password as an argument.
-- `loseit login --cookies FILE` (or `-` for stdin) imports www.loseit.com cookies exported from a logged-in browser: a Playwright/CDP JSON list, `storage_state` JSON, `cookies.txt`, or a `Cookie:` header. The export must include the HttpOnly `liauth` cookie.
+A login lasts 14 days. The session JWTs have a fixed expiry that use doesn't extend, and LoseIt returns no refresh token, so you log in again when the session runs out — with `--password` that's one non-interactive command. An expired or rejected session exits with code 3 and tells you how to log in again.
 
-A login lasts 14 days. The `liauth` cookie is a JWT with a fixed expiry that use doesn't extend. LoseIt returns no refresh token, so you log in again when the session runs out. With `--password` that's one non-interactive command. (If a login ever does return a refresh token, the CLI stores it and renews the session within 2 days of expiry.) An expired or rejected session exits with code 3 and tells you how to log in again.
+(The older `login --export` / `--import` / `--cookies` options belong to the retired web-app client and don't carry the mobile session.)
 
 ## Usage
 
@@ -74,22 +73,23 @@ loseit edit bread --food "whole wheat bread" --date yesterday   # swap food, kee
 loseit delete cookies --date yesterday           # or --all [--meal dinner]
 loseit copy --from yesterday --meal breakfast    # repeat a meal today
 loseit recent [QUERY] / search QUERY / food ID / weight [--days N]
-loseit food-backup ID / food-edit ID --set protein_g=0 / food-restore FILE   # food backups + editing (edit backs up first; the web service currently rejects food saves — see SKILL.md)
+loseit food-backup ID / food-edit ID --set protein_g=0 / food-restore FILE   # food backups + editing (edit backs up first, writes via the mobile API)
+loseit barcode CODE / nl "2 eggs and a cup of milk"   # barcode lookup; free-text parsing
 loseit recipes / recipe REF / recipe-create NAME "INGREDIENT"...   # recipes; create auto-picks an icon
 loseit recipe-icon REF [ICON] / icons [QUERY]    # set a recipe's icon; browse the icon vocabulary
 ```
 
-Dates are `today`, `yesterday`, `tomorrow`, `±N` or `YYYY-MM-DD`. Foods resolve from your recent foods first (with the amount you usually log), then from LoseIt's search. Ids from `recent`/`search` output work as 8-character prefixes. Run `loseit --help` or `loseit <command> --help` for details.
+Dates are `today`, `yesterday`, `tomorrow`, `±N` or `YYYY-MM-DD`. Foods resolve from your recent foods first (with the amount you usually log), then from a local snapshot of your database, then from LoseIt's live search. Ids from `recent`/`search` output work as 8-character prefixes. Run `loseit --help` or `loseit <command> --help` for details.
 
 ## How it works
 
-LoseIt's web app talks to `https://www.loseit.com/web/service` using GWT-RPC, a positional serialization format whose field layouts live only in the app's compiled JavaScript. This client:
+Lose It! retired its GWT-RPC web service in December 2026, so this client speaks the mobile app's protocol instead:
 
-1. **Logs in** through a real Chrome window (Playwright). The web login form adds a reCAPTCHA Enterprise token, but the login API also accepts a plain password grant, which `login --password` uses. It saves the session cookies plus the app's GWT permutation and policy hash to `~/.config/loseit/session.json`.
-2. **Extracts the protocol schema** from LoseIt's own JavaScript (`client/gwt_schema.py`). It downloads the permutation script and its deferred fragments, finds every type's serializer and deserializer functions, compiles them to a small op list, and reads method parameter types from the service proxy. The result is cached per app version and rebuilt automatically when LoseIt redeploys.
-3. **Encodes and decodes requests** with that schema. It round-trips recorded requests byte for byte, and the response decoder fails loudly if anything is left unread.
-4. **Logs food the way the web app does**: `getFood` (serving options), then `getUnsavedFoodLogEntry` (a server-prefilled entry), then set the day, meal and serving, then `updateFoodLogEntry`.
-5. **Resolves plain-text items** against a local index of your recent foods (`~/.config/loseit/recent-foods.json`), then search. Candidates are sized in parallel so calorie hints and unit checks are cheap.
+1. **Logs in** against `api.loseit.com/account/login` (a plain password grant; no browser). The session JWTs are cached at `~/.config/loseit/mobile-session.json`.
+2. **Reads from a local snapshot**: the sync gateway's full-database download (SQLite) at `~/.config/loseit/snapshot.sqlite`, kept current with incremental sync pulls keyed by a sync token. Local-only indexes are added to the snapshot cache, which keeps searches and resolution fast.
+3. **Writes as protobuf transaction bundles** to the gateway (`user/loseItTransactionBundle`), following the app's transaction discipline. Deletes are full-object tombstones — never `deleteByIds`, which addresses rows by a legacy id that is `-1` for every modern row. Each bundle carries the snapshot's sync token, so if the account changed in the app since the snapshot, the gateway's conflict response (HTTP 409) stops the write instead of overwriting the newer state.
+4. **Verifies every write against the server**: after sending, a sync pull must echo the change back (with a full download as fallback) before the write is reported as saved.
+5. **Resolves plain-text items** against a local index of your recent foods (`~/.config/loseit/recent-foods.json`), then the snapshot, then the live food-database search; logging a live-only food registers it in the same bundle.
 
 [`docs/HANDOFF.md`](docs/HANDOFF.md) has the architecture, verified field positions and project status.
 
@@ -100,4 +100,4 @@ uv venv && uv pip install -e . pytest
 .venv/bin/pytest tests/ -q
 ```
 
-Tests run offline against fixtures decoded from recorded traffic, with a fake LoseIt server.
+Tests run offline against a fixture database with a fake sync gateway (347 tests).
