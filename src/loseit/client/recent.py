@@ -159,17 +159,41 @@ def _primary_hit(words: list[str], info: dict) -> bool:
     return any(w in primary for w in words)
 
 
+def _word_hit(word: str, name_words: list[str]) -> bool:
+    return word in name_words or any(
+        h.startswith(word) for h in name_words if len(word) >= 3)
+
+
+def _primary_match(words: list[str], info: dict) -> bool:
+    """Like _primary_hit but prefix-tolerant ("potato" matches the
+    primary word "potatoes")."""
+    primary = normalize_words(info.get("category", "")) + normalize_words(info["name"])[:1]
+    return any(_word_hit(w, primary) for w in words)
+
+
+# A different dish *form* is a different food: "cooked potato" is not
+# potato chips, "carrot" is not carrot cake. When the query doesn't
+# name the form, results carrying one rank below plainer matches.
+_FORM_WORDS = {"chip", "cake", "pie", "frie"}   # normalize_words() singulars
+
+
 def rank_search_results(query: str, results: list[dict]) -> list[dict]:
-    """Re-rank server search hits: all words matched first, then fewer extra
-    words (so "carrot" prefers "Carrots, Medium" over "Carrot cake w/…"),
-    keeping server order as the tiebreak."""
+    """Re-rank server search hits: foods the query is *about* first
+    (the query word names the food itself — its category or first name
+    word — so "cooked potato" prefers "Potatoes, boiled" over
+    "Perogies, Potato Cheese"), then plain forms over transformed
+    ones (no chips/cake/pie/fries unless asked), then all words
+    matched, then fewer extra words (so "carrot" prefers "Carrots,
+    Medium" over "Carrot cake w/…"), keeping server order as the
+    tiebreak."""
     words = normalize_words(query)
 
     def key(pair):
         i, r = pair
         name = normalize_words(f"{r['name']} {r.get('brand', '')}")
-        hits = sum(1 for w in words if w in name)
-        return (-hits, len(name) - hits, i)
+        hits = sum(1 for w in words if _word_hit(w, name))
+        form = any(w in _FORM_WORDS and w not in words for w in name)
+        return (not _primary_match(words, r), form, -hits, len(name) - hits, i)
 
     return [r for _, r in sorted(enumerate(results), key=key)]
 

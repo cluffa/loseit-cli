@@ -25,7 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 from . import mobile
 from .mobile import Diary, EntryFactory, LoseItAuthError, LoseItError
 from .parse import Item, default_meal, normalize_words, query_variants
-from .recent import REFRESH_DAYS, RecentFoods, _match_score, rank_search_results
+from .recent import REFRESH_DAYS, RecentFoods, _match_score, _primary_match, rank_search_results
 from .session import SessionStore  # noqa: F401  (kept for legacy importers)
 
 __all__ = ["LoseItAPI", "LoseItError", "LoseItAuthError", "PartialLogError",
@@ -203,6 +203,12 @@ class LoseItAPI:
         return self._fitnow_cache
 
     def _remember_fitnow(self, foods: list[dict]) -> None:
+        import threading
+        lock = self.__dict__.setdefault("_remember_lock", threading.Lock())
+        with lock:
+            self._remember_fitnow_locked(foods)
+
+    def _remember_fitnow_locked(self, foods: list[dict]) -> None:
         cache = self._fitnow_models()
         changed = False
         for food in foods:
@@ -220,15 +226,37 @@ class LoseItAPI:
                 pass
 
     def _live_search(self, query: str, limit: int, brand: str | None = None) -> list[dict]:
+        """Live fitnow search, cached per (query, limit, brand) for the
+        life of this process — one multi-item log used to pay the ~30 s
+        live call once per item (plus retries of near-identical
+        variant queries)."""
+        key = (query.strip().lower(), limit, (brand or "").lower())
+        cache = self.__dict__.setdefault("_live_cache", {})
+        if key in cache:
+            return cache[key]
         client = self._fitnow()
         if client is None:
+            cache[key] = []
             return []
         try:
             foods = client.search(query, limit=limit, brand=brand)
         except Exception:
-            return []   # live search is best-effort; the snapshot still answers
+            foods = []   # live search is best-effort; the snapshot still answers
+        cache[key] = foods
         self._remember_fitnow(foods)
         return foods
+
+    def _prefetch_live(self, queries: list[str]) -> None:
+        """Warm the live-search cache for several queries in parallel
+        (the calls are independent HTTP requests; serially they cost
+        ~30 s each). Best-effort: failures land in the cache as []."""
+        todo = [q for q in dict.fromkeys(queries)
+                if (q.strip().lower(), 15, "") not in self.__dict__.get("_live_cache", {})]
+        if not todo or self._fitnow() is None:
+            return
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
+            list(pool.map(lambda q: self._live_search(q, limit=15), todo))
 
     def barcode_search(self, code: str) -> dict | None:
         """Look a barcode/UPC up in the live database; returns a
@@ -449,12 +477,19 @@ class LoseItAPI:
 
     # ── foods ──
     def search_foods(self, query: str, limit: int = 10, details: bool = True,
-                     brand: str | None = None) -> list[dict]:
+                     brand: str | None = None, live: bool = False) -> list[dict]:
         """Search foods: the user's database snapshot first (their
         foods, custom foods and recipes, best name matches first), then
         the live fitnow database search (the app's server search; see
         client/fitnow.py), de-duplicated by food id. Live search is
-        best-effort — if it is unavailable the snapshot still answers."""
+        best-effort — if it is unavailable the snapshot still answers.
+
+        Local-first: when the snapshot already has a full-score match
+        the query is *about* (its category or first name word), or
+        enough snapshot hits to fill the page, the live call is skipped
+        — it costs ~30 s and the local answer is the one the user
+        almost always means. Pass live=True (or give a brand) to force
+        the live merge."""
         diary = self._diary()
         words = normalize_words(query)
         scored = []
@@ -468,6 +503,8 @@ class LoseItAPI:
                       if brand.lower() in (f["brand"] or "").lower()]
         results = [{"food_id": f["food_id"], "name": f["name"], "brand": f["brand"],
                     "category": f["category"]} for _, f in scored[:limit]]
+        strong_local = bool(scored) and scored[0][0] >= 1.0 and (
+            len(results) >= limit or _primary_match(words, scored[0][1]))
         if details:
             for result in results:
                 food = diary.food(bytes.fromhex(result["food_id"]))
@@ -477,7 +514,9 @@ class LoseItAPI:
                     result["calories"] = round(
                         food["per_base"]["calories"] * option["base_units"], 1)
         seen = {r["food_id"] for r in results}
-        for food in self._live_search(query, limit=limit, brand=brand):
+        live_hits = [] if (strong_local and not live and not brand) \
+            else self._live_search(query, limit=limit, brand=brand)
+        for food in live_hits:
             if food["food_id"] in seen or len(results) >= limit:
                 continue
             if brand and brand.lower() not in (food["brand"] or "").lower():
@@ -1056,6 +1095,17 @@ class LoseItAPI:
             choice = min(known_cal, key=lambda c: abs((c["calories"] or 0) - item.calories))
         elif candidates[0]["fits"]:
             choice = candidates[0]
+            if choice["fallback"] and item.unit and choice["source"] == "search":
+                # The top search match only "fits" by swapping the
+                # requested unit for its default serving (a whole-fish
+                # entry sized as 1 Serving for a '5 oz salmon'
+                # request). A candidate that truly comes in the
+                # requested unit is the better default. (Recents keep
+                # priority — a unit swap on the user's own food is
+                # normal.)
+                true_fit = next((c for c in fits if not c["fallback"]), None)
+                if true_fit is not None:
+                    choice = true_fit
         elif any(c["fits"] and not c["fallback"] for c in candidates):
             choice = next(c for c in candidates if c["fits"] and not c["fallback"])
         else:
@@ -1063,6 +1113,9 @@ class LoseItAPI:
         if choice is not None and item.calories is not None and choice["fallback"] and not _near(
                 choice["calories"], item.calories):
             choice = None   # a swapped unit that doesn't match the hint is a guess
+        demote_warning = None
+        if choice is not None and item.calories is None:
+            choice, demote_warning = _demote_implausible(choice, fits)
         if choice is None:
             options = "; ".join(
                 f"{c['name']} ({c['food_id'][:8]}: {', '.join(c.get('units') or ['?'])})"
@@ -1075,6 +1128,8 @@ class LoseItAPI:
                              f"(e.g. '12 oz {item.query}') or a food id{hint}")
         out = {k: v for k, v in choice.items() if k not in ("fits", "fallback", "units", "unit_used")}
         out["alternatives"] = [_alt(c) for c in fits if c is not choice][:3]
+        if demote_warning:
+            out["warning"] = demote_warning
         if item.calories is not None:
             if not _near(choice["calories"], item.calories):
                 out["warning"] = (f"closest match is {choice['calories']:g} cal, not ~{item.calories:g}"
@@ -1258,6 +1313,9 @@ class LoseItAPI:
 
     def plan_items(self, items: list[Item], meal: str | None, target_date: date) -> list[dict]:
         """Resolve, size and validate every item before anything is written."""
+        # Warm the live-search cache for all name items in parallel:
+        # resolving serially paid one ~30 s live call per item.
+        self._prefetch_live([it.query for it in items if not it.is_id])
         default = meal or (default_meal(datetime.now().hour) if target_date == date.today() else None)
         plans = []
         for item in items:
@@ -1638,6 +1696,38 @@ class LoseItAPI:
         self._send(build, verify)
         return {"date": day_date_.isoformat(), "deleted": True,
                 "weight": round(float(rows[0]["Weight"]), 1)}
+
+
+def _demote_implausible(choice: dict, fits: list[dict]) -> tuple[dict, str | None]:
+    """Guard against bad database entries: when the chosen food's
+    calories per unit are an outlier next to the other fitting
+    candidates measured in the same unit — implausibly low (a generic
+    "Chicken Thighs" at 19 cal/oz beside peers at 33–66) or
+    implausibly high (a whole-fish "Salmon, Wild, Grilled" serving at
+    ~468 cal/oz beside peers at ~42–50) — swap to the best-ranked
+    in-band candidate and say so. Returns (choice, warning|None)."""
+    if not choice.get("calories") or not choice.get("amount") or not choice.get("unit_used"):
+        return choice, None
+    peers = [c for c in fits if c is not choice and c.get("calories")
+             and c.get("amount") and c.get("unit_used") == choice["unit_used"]]
+    if len(peers) < 2:
+        return choice, None
+    per = choice["calories"] / choice["amount"]
+    rates = sorted(c["calories"] / c["amount"] for c in peers)
+    median = rates[len(rates) // 2] if len(rates) % 2 else (
+        rates[len(rates) // 2 - 1] + rates[len(rates) // 2]) / 2
+    if median <= 0 or 0.6 * median <= per <= 2.5 * median:
+        return choice, None
+    direction = "low" if per < 0.6 * median else "high"
+    for cand in fits:
+        if cand is choice or not cand.get("calories") or not cand.get("amount"):
+            continue
+        if 0.6 * median <= cand["calories"] / cand["amount"] <= 2.5 * median:
+            warning = (f"skipped {choice['name']} ({per:g} cal per {choice['unit_used']}) — "
+                       f"implausibly {direction} next to similar foods (~{median:g}); "
+                       f"logged {cand['name']} instead")
+            return cand, warning
+    return choice, None
 
 
 def _alt(r: dict) -> dict:

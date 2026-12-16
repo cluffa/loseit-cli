@@ -426,14 +426,16 @@ def recent(query: str | None, limit: int, refresh: bool, as_json: bool):
 @click.option("--limit", type=int, default=10, show_default=True)
 @click.option("--brand", default=None, metavar="BRAND",
               help="Only foods of this brand (live database filter)")
+@click.option("--live", is_flag=True,
+              help="Always merge live database results (search is local-first by default)")
 @json_option
 @cli_error_handler
-def search(query: str, limit: int, brand: str | None, as_json: bool):
+def search(query: str, limit: int, brand: str | None, live: bool, as_json: bool):
     """Search LoseIt's food database."""
     from loseit.client.api import LoseItAPI
     from loseit.cli.formatting import print_table
 
-    results = LoseItAPI().search_foods(query, limit=limit, brand=brand)
+    results = LoseItAPI().search_foods(query, limit=limit, brand=brand, live=live)
     emit({"results": results}, as_json, lambda d: print_table(
         ["Food ID", "Name", "Brand", "Serving", "Cal"],
         [[r["food_id"][:8], r["name"], r["brand"], r.get("serving", ""),
