@@ -38,9 +38,18 @@ class StubFitNow:
         self._foods = foods
         self.calls = []
 
-    def search(self, query, limit=10):
-        self.calls.append((query, limit))
+    def search(self, query, limit=10, brand=None):
+        self.calls.append((query, limit, brand))
         return self._foods[:limit]
+
+    def barcode(self, code):
+        return self._foods[0] if code == "012345678905" else None
+
+    def natural_language(self, text):
+        return {"matched": [{"food": self._foods[0], "quantity": 2.0,
+                             "measure_id": 5, "measure_name": "Each",
+                             "original_text": "2 bananas"}],
+                "unmatched": ["a mystery"]}
 
 
 @pytest.fixture
@@ -69,7 +78,7 @@ def test_search_merges_live_results(api):
     assert [r["food_id"] for r in results] == [BANANA_ID]
     assert results[0]["serving"] == "1 Each"
     assert results[0]["calories"] == 105.0   # 89 / 0.847457 per banana
-    assert stub.calls == [("banana", 10)]
+    assert stub.calls == [("banana", 10, None)]
 
 
 def test_search_snapshot_wins_on_duplicate(api):
@@ -98,6 +107,34 @@ def test_log_live_food_registers_it(api):
     assert api.search_foods("banana")[0]["food_id"] == BANANA_ID
     again = api.log_food(BANANA_ID, amount=100, unit="gram", meal_type="lunch")
     assert again["calories"] == 89.0
+
+
+def test_barcode_search(api):
+    api, _ = api
+    hit = api.barcode_search("012345678905")
+    assert hit["food_id"] == BANANA_ID
+    assert hit["calories"] == 105.0
+    assert api.barcode_search("999999999999") is None
+    # And the barcode food can be logged by id afterwards
+    assert api.log_food(BANANA_ID, amount=1, unit="each",
+                        meal_type="breakfast")["calories"] == 105.0
+
+
+def test_natural_language(api):
+    api, _ = api
+    out = api.natural_language("2 bananas and a mystery")
+    assert out["unmatched"] == ["a mystery"]
+    (m,) = out["matched"]
+    assert m["food_id"] == BANANA_ID
+    assert m["quantity"] == 2.0 and m["unit"] == "Each"
+    assert m["calories"] == 210.0
+
+
+def test_search_brand_filter(api):
+    api, stub = api
+    assert api.search_foods("milk", brand="Kroger")[0]["brand"] == "Kroger"
+    assert stub.calls[-1] == ("milk", 10, "Kroger")
+    assert api.search_foods("milk", brand="NoSuchBrand") == []
 
 
 def test_live_failure_falls_back_to_snapshot(tmp_path):

@@ -90,6 +90,7 @@ def _proto_classes() -> dict:
         pool.AddSerializedFile(Path(__file__).with_name("fitnow_food_proto.bin").read_bytes())
         _CLASSES = {}
         for key, name in {"search_response": "fitnow.foundation.food.v1.FoodSearchResponse",
+                          "brand_response": "fitnow.foundation.food.v1.BrandSearchResponse",
                           "food": "fitnow.foundation.food.v1.Food"}.items():
             desc = pool.FindMessageTypeByName(name)
             try:
@@ -165,6 +166,32 @@ def model_from_json(data: dict) -> dict:
     return food
 
 
+_MM_CLASSES: dict | None = None
+
+
+def _multimodal_classes() -> dict:
+    """TextToFoodRequest / MultimodalFoodResponse (the app's
+    natural-language food parsing). The file imports
+    google/protobuf/duration.proto, seeded from the stdlib module."""
+    global _MM_CLASSES
+    if _MM_CLASSES is None:
+        from google.protobuf import duration_pb2
+        pool = descriptor_pool.DescriptorPool()
+        pool.AddSerializedFile(duration_pb2.DESCRIPTOR.serialized_pb)
+        pool.AddSerializedFile(Path(__file__).with_name("fitnow_food_proto.bin").read_bytes())
+        pool.AddSerializedFile(
+            Path(__file__).with_name("fitnow_multimodal_proto.bin").read_bytes())
+        _MM_CLASSES = {}
+        for key, name in {"request": "fitnow.foundation.multimodal.v1.TextToFoodRequest",
+                          "response": "fitnow.foundation.multimodal.v1.MultimodalFoodResponse"}.items():
+            desc = pool.FindMessageTypeByName(name)
+            try:
+                _MM_CLASSES[key] = message_factory.GetMessageClass(desc)
+            except AttributeError:   # protobuf < 5
+                _MM_CLASSES[key] = message_factory.MessageFactory(pool).GetPrototype(desc)
+    return _MM_CLASSES
+
+
 class FitNowClient:
     """HTTP client for the fitnow food-search service (no account auth)."""
 
@@ -172,22 +199,90 @@ class FitNowClient:
         self._http = http or httpx.Client(timeout=httpx.Timeout(30.0))
         self._device_id = device_id or DEFAULT_DEVICE_ID
 
+    def _headers(self) -> dict:
+        return {"X-FitNow-Api-Key": FITNOW_API_KEY,
+                "X-FitNow-Device-Id": self._device_id,
+                "Accept": "application/x-protobuf",
+                "User-Agent": "LoseIt/18.6.304 (Android)"}
+
+    def _get(self, path: str, params: dict):
+        try:
+            return self._http.get(
+                "https://food-search.prod.fitnowinc.com" + path,
+                params=params, headers=self._headers())
+        except httpx.HTTPError as exc:
+            raise FitNowError(f"Fitnow service unreachable: {exc}") from exc
+
     def search(self, query: str, limit: int = 10, brand: str | None = None,
                locale: str = "en-US") -> list[dict]:
         params = {"q": query, "locale": locale, "limit": limit}
         if brand:
             params["brand"] = brand
-        try:
-            resp = self._http.get(
-                SEARCH_URL, params=params,
-                headers={"X-FitNow-Api-Key": FITNOW_API_KEY,
-                         "X-FitNow-Device-Id": self._device_id,
-                         "Accept": "application/x-protobuf",
-                         "User-Agent": "LoseIt/18.6.304 (Android)"})
-        except httpx.HTTPError as exc:
-            raise FitNowError(f"Food search unreachable: {exc}") from exc
+        resp = self._get("/food/search", params)
         if resp.status_code != 200:
             raise FitNowError(f"Food search failed: HTTP {resp.status_code}")
         msg = _proto_classes()["search_response"]()
         msg.ParseFromString(resp.content)
         return [food_model(f) for f in msg.matches if not f.is_deleted]
+
+    def barcode(self, code: str, locale: str = "en-US") -> dict | None:
+        """The database food for a UPC/barcode, or None when the service
+        has no match. (The endpoint wants `barcode` + `preferred_locale`
+        — live-verified 2026-12-16.)"""
+        resp = self._get("/food/barcode",
+                         {"barcode": code, "preferred_locale": locale})
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            raise FitNowError(f"Barcode lookup failed: HTTP {resp.status_code}")
+        if not resp.content:
+            return None
+        food = _proto_classes()["food"]()
+        food.ParseFromString(resp.content)
+        if food.is_deleted or not food.unique_id:
+            return None
+        return food_model(food)
+
+    def brands(self, query: str, locale: str = "en-US") -> list[str]:
+        """Brand name suggestions for a prefix. (Live check 2026-12-16:
+        the endpoint answers 200 but returned no brands for common
+        queries; the working brand path is search(brand=...).)"""
+        resp = self._get("/brand/search",
+                         {"q": query, "preferred_locale": locale})
+        if resp.status_code != 200:
+            raise FitNowError(f"Brand search failed: HTTP {resp.status_code}")
+        msg = _proto_classes()["brand_response"]()
+        msg.ParseFromString(resp.content)
+        return [b.name for b in msg.brands if b.name]
+
+    def natural_language(self, text: str) -> dict:
+        """Parse free text ('2 eggs and a cup of milk') into matched
+        foods with quantities, the app's text-to-food feature.
+        Returns {"matched": [{food, quantity, measure_id, measure_name,
+        original_text}], "unmatched": [str]}."""
+        classes = _multimodal_classes()
+        request = classes["request"]()
+        request.input = text
+        try:
+            resp = self._http.post(
+                "https://food-search.prod.fitnowinc.com/food/natural-language",
+                content=request.SerializeToString(),
+                headers={**self._headers(), "Content-Type": "application/x-protobuf"})
+        except httpx.HTTPError as exc:
+            raise FitNowError(f"Fitnow service unreachable: {exc}") from exc
+        if resp.status_code != 200:
+            raise FitNowError(f"Natural-language parse failed: HTTP {resp.status_code}")
+        msg = classes["response"]()
+        msg.ParseFromString(resp.content)
+        matched = []
+        for m in msg.matched:
+            if m.food.is_deleted or not m.food.unique_id:
+                continue
+            matched.append({
+                "food": food_model(m.food),
+                "quantity": float(m.quantity) if m.quantity else 1.0,
+                "measure_id": int(m.measure_type),
+                "measure_name": MEASURE_NAMES.get(int(m.measure_type), ("", ""))[0],
+                "original_text": m.original_text,
+            })
+        return {"matched": matched, "unmatched": list(msg.unmatched)}

@@ -53,7 +53,10 @@ Quick reference (JSON output when piped; dates: today|yesterday|tomorrow|±N|YYY
   loseit recipe-delete REF              delete a recipe (REF = name or recipe id prefix)
   loseit recipe-icon REF [ICON]         set a recipe's icon; without ICON, auto-pick from its name
   loseit icons [QUERY]                  the icon vocabulary (fuzzy-filtered by QUERY)
-  loseit weight [--days N]              weigh-ins
+  loseit weight [--days N]              weigh-ins; --set LB [--date D] records one,
+                                        --delete [--date D] removes one
+  loseit barcode CODE                   look up a food by barcode/UPC (live database)
+  loseit nl "TEXT"                      parse free text into foods ('2 eggs and a cup of milk')
   loseit skill [install]                agent skill (SKILL.md) for AI assistants
   loseit completion [zsh|bash|fish]     tab completion: eval "$(loseit completion zsh)"
 Foods resolve from your recent foods first, then search. Ids from recent or
@@ -421,19 +424,66 @@ def recent(query: str | None, limit: int, refresh: bool, as_json: bool):
 @main.command()
 @click.argument("query")
 @click.option("--limit", type=int, default=10, show_default=True)
+@click.option("--brand", default=None, metavar="BRAND",
+              help="Only foods of this brand (live database filter)")
 @json_option
 @cli_error_handler
-def search(query: str, limit: int, as_json: bool):
+def search(query: str, limit: int, brand: str | None, as_json: bool):
     """Search LoseIt's food database."""
     from loseit.client.api import LoseItAPI
     from loseit.cli.formatting import print_table
 
-    results = LoseItAPI().search_foods(query, limit=limit)
+    results = LoseItAPI().search_foods(query, limit=limit, brand=brand)
     emit({"results": results}, as_json, lambda d: print_table(
         ["Food ID", "Name", "Brand", "Serving", "Cal"],
         [[r["food_id"][:8], r["name"], r["brand"], r.get("serving", ""),
           f"{r['calories']:g}" if "calories" in r else ""] for r in d["results"]],
         title=f"Search: {query}"))
+
+
+@main.command()
+@click.argument("code")
+@json_option
+@cli_error_handler
+def barcode(code: str, as_json: bool):
+    """Look up a food by its barcode/UPC in the live database. The
+    result's food id can be logged like any search result."""
+    from loseit.client.api import LoseItAPI
+    from loseit.cli.formatting import print_table
+
+    result = LoseItAPI().barcode_search(code)
+    if result is None:
+        fail(f"No food found for barcode {code}", EXIT_ERROR, "not_found", as_json)
+    emit({"result": result}, as_json, lambda d: print_table(
+        ["Food ID", "Name", "Brand", "Serving", "Cal"],
+        [[result["food_id"][:8], result["name"], result["brand"],
+          result.get("serving", ""),
+          f"{result['calories']:g}" if "calories" in result else ""]],
+        title=f"Barcode: {code}"))
+
+
+@main.command()
+@click.argument("text")
+@json_option
+@cli_error_handler
+def nl(text: str, as_json: bool):
+    """Parse free text into foods ('2 eggs and a cup of milk') using
+    the app's text-to-food service. Matched foods can be logged by id."""
+    from loseit.client.api import LoseItAPI
+    from loseit.cli.formatting import print_table
+
+    result = LoseItAPI().natural_language(text)
+
+    def human(d):
+        print_table(
+            ["Food ID", "Name", "Amount", "Cal", "From text"],
+            [[m["food_id"][:8], m["name"], f"{m['quantity']:g} {m['unit']}",
+              f"{m['calories']:g}" if m["calories"] is not None else "",
+              m["original_text"]] for m in d["matched"]],
+            title="Parsed foods")
+        for unmatched in d["unmatched"]:
+            click.echo(f"  (no match: {unmatched})")
+    emit(result, as_json, human)
 
 
 @main.command()
@@ -629,14 +679,33 @@ def icons(query: str | None, as_json: bool):
 
 @main.command()
 @click.option("--days", type=int, default=90, show_default=True)
+@click.option("--set", "set_weight", type=float, default=None, metavar="LB",
+              help="Record a weigh-in of this many pounds (with --date; default today)")
+@click.option("--delete", "delete_weight", is_flag=True,
+              help="Delete the weigh-in on --date (default today)")
+@click.option("--date", "target_date", default=None, shell_complete=complete_date,
+              help="Day for --set/--delete (e.g. yesterday, 2026-12-01)")
 @json_option
 @cli_error_handler
-def weight(days: int, as_json: bool):
-    """Recorded weigh-ins."""
+def weight(days: int, set_weight: float | None, delete_weight: bool,
+           target_date: str | None, as_json: bool):
+    """Recorded weigh-ins; --set records one, --delete removes one."""
     from loseit.client.api import LoseItAPI
     from loseit.cli.formatting import print_table
 
-    results = LoseItAPI().get_weight_history(days)
+    api = LoseItAPI()
+    if set_weight is not None:
+        result = api.log_weight(set_weight, _date(target_date) if target_date else None)
+        emit({"weight": result}, as_json,
+             lambda d: click.echo(f"✓ {d['weight']['date']}: {d['weight']['weight']:.1f} lb"))
+        return
+    if delete_weight:
+        result = api.delete_weight(_date(target_date) if target_date else None)
+        emit({"weight": result}, as_json,
+             lambda d: click.echo(f"✓ Deleted weigh-in on {d['weight']['date']} "
+                                  f"({d['weight']['weight']:.1f} lb)"))
+        return
+    results = api.get_weight_history(days)
 
     def human(d):
         if not d["weight_history"]:
