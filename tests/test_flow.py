@@ -70,6 +70,21 @@ def test_demote_implausible_high_outlier():
     assert warning and "implausibly high" in warning
 
 
+def test_demote_replacement_must_share_the_unit():
+    # Neon review catch (Dec 16, 2026): the replacement search compared
+    # per-unit rates across different units. A Gram candidate whose
+    # rate lands in the Ounce band must not be picked.
+    bad = _cand("Chicken Thighs", 104.4)
+    peers = [_cand("Chicken Thighs Grilled", 355.3),
+             _cand("Chicken thighs skinless boneless", 176.0),
+             _cand("Chicken, Thigh, Meat Only, Raw", 185.5)]
+    other_unit = {"name": "Chicken (grams)", "calories": 185.5, "amount": 5.4,
+                  "unit_used": "Gram", "fits": True}
+    choice, warning = _demote_implausible(bad, [bad, other_unit] + peers)
+    assert choice["name"] == "Chicken Thighs Grilled"
+    assert warning and "skipped Chicken Thighs" in warning
+
+
 class _StubLive:
     def __init__(self):
         self.calls = []
