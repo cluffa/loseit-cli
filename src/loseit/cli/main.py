@@ -244,8 +244,14 @@ def main():
                    "browser: JSON, cookies.txt or a Cookie header ('-' reads stdin)")
 def login(browser: str | None, do_export: bool, import_blob: str | None,
           use_password: bool, cookie_file: str | None):
-    """Log in through a pop-up browser window (or headlessly, or import/export a session)."""
-    from loseit.client.auth import AuthManager
+    """Log in with email and password (the mobile API session).
+
+    The session is cached for its ~14-day life; later commands re-login
+    from LOSEIT_EMAIL / LOSEIT_PASSWORD or ~/.config/loseit/credentials.env
+    only when it has expired. --export/--import still handle the legacy
+    web-service session format for compatibility.
+    """
+    from loseit.client.mobile import LoseItError, MobileClient
     from loseit.client.session import Session, SessionStore
 
     if do_export:
@@ -268,12 +274,12 @@ def login(browser: str | None, do_export: bool, import_blob: str | None,
         click.echo(f"Imported session for {session.username} (ID: {session.user_id})")
         return
 
-    auth = AuthManager()
+    if cookie_file or browser:
+        fail("Browser/cookie login belonged to the retired LoseIt web service. "
+             "Use 'loseit login --password' instead.", EXIT_AUTH, "auth")
+
     try:
-        if cookie_file:
-            with click.open_file(cookie_file) as stream:
-                auth.login_from_cookies(stream.read())
-        elif use_password:
+        if use_password:
             interactive = sys.stdin.isatty()
             email = os.environ.get("LOSEIT_EMAIL") or (
                 click.prompt("LoseIt email", err=True) if interactive else "")
@@ -282,13 +288,16 @@ def login(browser: str | None, do_export: bool, import_blob: str | None,
             if not (email and password):
                 fail("Set LOSEIT_EMAIL and LOSEIT_PASSWORD (or run in a terminal to be prompted).",
                      EXIT_USAGE, "invalid")
-            auth.login_with_password(email, password)
-        elif browser:
-            auth.login_from_browser(browser)
+            session = MobileClient().login(email, password)
         else:
-            auth.login_with_window()
-    except OSError as e:
-        fail(f"Could not read cookies: {e}", EXIT_USAGE, "invalid")
+            client = MobileClient()
+            if client.has_auth():
+                session = client.session()
+            else:
+                session = client.login()
+        click.echo(f"Logged in as {session.username} (ID: {session.user_id})")
+    except LoseItError as e:
+        fail(str(e), EXIT_AUTH, "auth")
     except (RuntimeError, ValueError) as e:
         fail(str(e), EXIT_AUTH, "auth")
 
