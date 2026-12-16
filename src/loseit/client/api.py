@@ -155,13 +155,80 @@ def _row_totals(row: dict) -> dict:
 class LoseItAPI:
     """High-level LoseIt API client (mobile backend)."""
 
-    def __init__(self, client: mobile.MobileClient | None = None):
+    def __init__(self, client: mobile.MobileClient | None = None, fitnow_client=None):
         self._client = client or mobile.MobileClient()
         if not self._client.has_auth():
             raise LoseItAuthError("Not authenticated.")
         self._store = mobile.SnapshotStore(self._client)
         self._factory = EntryFactory()
         self._overlay: dict[str, bool] | None = None
+        # Live food search (client/fitnow.py). An explicit client wins;
+        # the default real client is only built against the real mobile
+        # backend (test fakes stay offline), and any live failure falls
+        # back to snapshot-only search.
+        self._fitnow_client = fitnow_client
+        self._fitnow_auto = fitnow_client is None and isinstance(
+            self._client, mobile.MobileClient)
+        self._fitnow_cache: dict[str, dict] | None = None
+
+    # ── live (fitnow) food search ──
+    def _fitnow(self):
+        if self._fitnow_client is None and self._fitnow_auto:
+            from . import fitnow as fitnow_mod
+            device_id = fitnow_mod.DEFAULT_DEVICE_ID
+            session = mobile.MobileSession.load()
+            if session is not None and session.device_id:
+                device_id = session.device_id
+            self._fitnow_client = fitnow_mod.FitNowClient(device_id=device_id)
+        return self._fitnow_client
+
+    def _fitnow_cache_path(self):
+        from pathlib import Path
+        from . import session as session_mod  # read at call time (tests patch it)
+        return Path(session_mod.SESSION_DIR) / "fitnow-foods.json"
+
+    def _fitnow_models(self) -> dict[str, dict]:
+        """Cached fitnow food models by food id (memory + the
+        fitnow-foods.json sidecar, so an id found by `search` in one
+        process can be logged by a later one)."""
+        if self._fitnow_cache is None:
+            self._fitnow_cache = {}
+            try:
+                data = json.loads(self._fitnow_cache_path().read_text())
+                from .fitnow import model_from_json
+                for food_id, model in data.items():
+                    self._fitnow_cache[food_id] = model_from_json(model)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return self._fitnow_cache
+
+    def _remember_fitnow(self, foods: list[dict]) -> None:
+        cache = self._fitnow_models()
+        changed = False
+        for food in foods:
+            if cache.get(food["food_id"]) != food:
+                cache[food["food_id"]] = food
+                changed = True
+        if changed:
+            from .fitnow import model_to_json
+            path = self._fitnow_cache_path()
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                path.write_text(json.dumps(
+                    {fid: model_to_json(f) for fid, f in cache.items()}, indent=1))
+            except OSError:
+                pass
+
+    def _live_search(self, query: str, limit: int) -> list[dict]:
+        client = self._fitnow()
+        if client is None:
+            return []
+        try:
+            foods = client.search(query, limit=limit)
+        except Exception:
+            return []   # live search is best-effort; the snapshot still answers
+        self._remember_fitnow(foods)
+        return foods
 
     def _account_key(self) -> str:
         """The recents index is keyed per account (by user id) so one
@@ -337,9 +404,11 @@ class LoseItAPI:
 
     # ── foods ──
     def search_foods(self, query: str, limit: int = 10, details: bool = True) -> list[dict]:
-        """Search the foods in the user's database snapshot (their foods,
-        custom foods and recipes — the app's server search is not yet
-        reachable; see PHASE2B.md). Best name matches first."""
+        """Search foods: the user's database snapshot first (their
+        foods, custom foods and recipes, best name matches first), then
+        the live fitnow database search (the app's server search; see
+        client/fitnow.py), de-duplicated by food id. Live search is
+        best-effort — if it is unavailable the snapshot still answers."""
         diary = self._diary()
         words = normalize_words(query)
         scored = []
@@ -358,6 +427,20 @@ class LoseItAPI:
                     result["serving"] = f"{option['quantity']:g} {option['name']}"
                     result["calories"] = round(
                         food["per_base"]["calories"] * option["base_units"], 1)
+        seen = {r["food_id"] for r in results}
+        for food in self._live_search(query, limit=limit):
+            if food["food_id"] in seen or len(results) >= limit:
+                continue
+            seen.add(food["food_id"])
+            result = {"food_id": food["food_id"], "name": food["name"],
+                      "brand": food["brand"], "category": food["category"]}
+            if details:
+                option = self._default_option(food)
+                calories = food["per_base"].get("calories")
+                if option is not None and calories is not None:
+                    result["serving"] = f"{option['quantity']:g} {option['name']}"
+                    result["calories"] = round(calories * option["base_units"], 1)
+            results.append(result)
         recent = RecentFoods.load(self._account_key())
         recent.remember(results)
         recent.save()
@@ -376,6 +459,8 @@ class LoseItAPI:
     def _food_model(self, food_id: str) -> dict:
         diary = self._diary()
         food = diary.food(bytes.fromhex(food_id))
+        if food is None:
+            food = self._fitnow_models().get(food_id)
         if food is None:
             raise LookupError(f"No food found for id {food_id}")
         return food
@@ -711,13 +796,13 @@ class LoseItAPI:
     def _estimate_calories(self, candidates: list[dict]) -> None:
         """Fill in calories for the amount/unit each candidate would be
         logged at, and whether that amount/unit works at all ("fits")."""
-        diary = self._diary()
         for c in candidates:
             c.update(fits=True, fallback=False, units=None, unit_used=None)
             if c["calories"] is not None:
                 continue
-            food = diary.food(bytes.fromhex(c["food_id"]))
-            if food is None:
+            try:
+                food = self._food_model(c["food_id"])
+            except LookupError:
                 c["fits"] = False
                 continue
             c["units"] = [o["name"] for o in food["options"]]
@@ -817,8 +902,19 @@ class LoseItAPI:
                      if r["MealType"] == MEALS.index(meal_base)), default=-1) + 1
         entry_uid = mobile.new_entry_uid()
         now = mobile.now_ms()
+        # A live-search (fitnow) food that is not in the snapshot yet is
+        # registered in the same bundle (ActiveFood + serving rows), the
+        # way the app adds a database food to the user's database the
+        # first time it is logged.
+        register = (food.get("source") == "fitnow"
+                    and diary.food(food["uid"]) is None)
 
         def build(tx):
+            if register:
+                self._factory.fill_database_food(
+                    tx.activeFoods.add(),
+                    [tx.activeFoodServings.add() for _ in food["options"]],
+                    food, now_ms=now, day=day)
             entry = tx.foodLogEntries.add()
             self._factory.fill_from_spec(
                 entry, food, day=day, meal_type=MEALS.index(meal_base), order=order,

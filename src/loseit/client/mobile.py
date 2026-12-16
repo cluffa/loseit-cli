@@ -1075,6 +1075,55 @@ class EntryFactory:
         serving_row.lastUpdated = now_ms
         serving_row.deleted = False
 
+    def fill_database_food(self, active, serving_rows: list, food: dict, *,
+                           now_ms: int, day: int) -> None:
+        """Fill the ActiveFood + serving rows that register a fitnow
+        database food in the user's database, mirroring fill_custom_food
+        minus the customFoods NamedEntry (this food is not a custom
+        food). `food` is a Diary-shaped model whose per_base nutrients
+        are per batch and whose options are normalized to quantity 1.0
+        with base_units in batches per unit (see client/fitnow.py); the
+        ActiveFood's own serving is the food's default option, with
+        totals for one default serving.
+        """
+        default = None
+        for option in food["options"]:
+            if option["measure_id"] == food.get("default_measure_id"):
+                default = option
+                break
+        if default is None:
+            default = food["options"][0]
+        totals = {k: (v * default["base_units"] if v is not None else None)
+                  for k, v in food["per_base"].items()}
+        totals["ext"] = {k: v * default["base_units"]
+                         for k, v in (food.get("ext_per_base") or {}).items()}
+        active.id = -1
+        _fill_food(active.foodIdentifier, food)
+        size = active.foodServing.servingSize
+        size.displayName = display_name(default["quantity"], default["name"],
+                                        default["plural"])
+        size.baseUnits = default["base_units"]
+        size.quantity = default["quantity"]
+        size.measure.measureId = default["measure_id"]
+        size.measure.name = default["name"]
+        size.measure.pluralName = default["plural"] or default["name"]
+        size.isDefault = True
+        _fill_nutrients(active.foodServing.nutrients, totals, default["base_units"])
+        active.visible = True
+        active.lastUsed = day
+        active.totalUsages = 0
+        active.visibleInMyFoods = False
+        active.locallyMigratedRecord = False
+        active.lastUpdated = now_ms
+        for row_proto, option in zip(serving_rows, food["options"]):
+            row_proto.foodUniqueId = food["uid"]
+            row_proto.measureId = option["measure_id"]
+            row_proto.quantity = option["quantity"]
+            row_proto.baseMultiplier = option["base_units"]
+            row_proto.created = now_ms
+            row_proto.lastUpdated = now_ms
+            row_proto.deleted = False
+
     def fill_from_spec(self, entry, food: dict, *, day: int, meal_type: int,
                        order: int, quantity: float, measure_id: int,
                        name: str, plural: str, base_units: float,
