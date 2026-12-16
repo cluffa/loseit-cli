@@ -219,16 +219,61 @@ class LoseItAPI:
             except OSError:
                 pass
 
-    def _live_search(self, query: str, limit: int) -> list[dict]:
+    def _live_search(self, query: str, limit: int, brand: str | None = None) -> list[dict]:
         client = self._fitnow()
         if client is None:
             return []
         try:
-            foods = client.search(query, limit=limit)
+            foods = client.search(query, limit=limit, brand=brand)
         except Exception:
             return []   # live search is best-effort; the snapshot still answers
         self._remember_fitnow(foods)
         return foods
+
+    def barcode_search(self, code: str) -> dict | None:
+        """Look a barcode/UPC up in the live database; returns a
+        search-style result (loggable by its food_id) or None."""
+        client = self._fitnow()
+        if client is None:
+            return None
+        food = client.barcode(code)
+        if food is None:
+            return None
+        self._remember_fitnow([food])
+        result = {"food_id": food["food_id"], "name": food["name"],
+                  "brand": food["brand"], "category": food["category"]}
+        option = self._default_option(food)
+        calories = food["per_base"].get("calories")
+        if option is not None and calories is not None:
+            result["serving"] = f"{option['quantity']:g} {option['name']}"
+            result["calories"] = round(calories * option["base_units"], 1)
+        return result
+
+    def natural_language(self, text: str) -> dict:
+        """Parse free text into foods via the app's text-to-food
+        service: matched foods with quantities/units and per-item
+        calories, plus anything the service couldn't match. Matched
+        foods are cached, so they can be logged by food_id."""
+        client = self._fitnow()
+        if client is None:
+            raise LoseItError("Natural-language parsing needs the live food service.")
+        parsed = client.natural_language(text)
+        matched = []
+        for m in parsed["matched"]:
+            food = m["food"]
+            self._remember_fitnow([food])
+            option = next((o for o in food["options"]
+                           if o["measure_id"] == m["measure_id"]), None)
+            calories = None
+            if option is not None and food["per_base"].get("calories") is not None:
+                calories = round(food["per_base"]["calories"] * m["quantity"]
+                                 / option["quantity"] * option["base_units"], 1)
+            matched.append({
+                "food_id": food["food_id"], "name": food["name"], "brand": food["brand"],
+                "quantity": m["quantity"], "unit": m["measure_name"],
+                "calories": calories, "original_text": m["original_text"],
+            })
+        return {"matched": matched, "unmatched": parsed["unmatched"]}
 
     def _account_key(self) -> str:
         """The recents index is keyed per account (by user id) so one
@@ -403,7 +448,8 @@ class LoseItAPI:
         return recent
 
     # ── foods ──
-    def search_foods(self, query: str, limit: int = 10, details: bool = True) -> list[dict]:
+    def search_foods(self, query: str, limit: int = 10, details: bool = True,
+                     brand: str | None = None) -> list[dict]:
         """Search foods: the user's database snapshot first (their
         foods, custom foods and recipes, best name matches first), then
         the live fitnow database search (the app's server search; see
@@ -417,6 +463,9 @@ class LoseItAPI:
             if score > 0:
                 scored.append((score, food))
         scored.sort(key=lambda x: (-x[0], x[1]["name"]))
+        if brand:
+            scored = [(s, f) for s, f in scored
+                      if brand.lower() in (f["brand"] or "").lower()]
         results = [{"food_id": f["food_id"], "name": f["name"], "brand": f["brand"],
                     "category": f["category"]} for _, f in scored[:limit]]
         if details:
@@ -428,8 +477,10 @@ class LoseItAPI:
                     result["calories"] = round(
                         food["per_base"]["calories"] * option["base_units"], 1)
         seen = {r["food_id"] for r in results}
-        for food in self._live_search(query, limit=limit):
+        for food in self._live_search(query, limit=limit, brand=brand):
             if food["food_id"] in seen or len(results) >= limit:
+                continue
+            if brand and brand.lower() not in (food["brand"] or "").lower():
                 continue
             seen.add(food["food_id"])
             result = {"food_id": food["food_id"], "name": food["name"],
@@ -523,33 +574,113 @@ class LoseItAPI:
         while path.exists():
             path = directory / f"{food_id[:8]}-{stamp}-{n}.json"
             n += 1
-        row = {k: (v.hex() if isinstance(v, bytes) else v) for k, v in food["row"].items()}
+        row = {k: (v.hex() if isinstance(v, bytes) else v)
+               for k, v in (food.get("row") or {}).items()}
         payload = {"food_id": food_id, "backed_up_at": now.isoformat(),
                    "food": {"active_food": row, "serving_options": food["options"],
-                            "per_base_nutrients": food["per_base"]}}
+                            "per_base_nutrients": food["per_base"],
+                            "ext_per_base_nutrients": food.get("ext_per_base") or {}}}
         path.write_text(json.dumps(payload, indent=1))
         path.chmod(0o600)
         return {"food_id": food_id, "backup": str(path), "name": food["name"]}
 
+    _GRAMS_PER_UNIT = {8: 1.0, 9: 1000.0, 6: 28.349523125, 7: 453.59237}
+
+    def _send_food_model(self, food: dict) -> None:
+        """Write a food model back as an ActiveFood upsert (all serving
+        options as rows) through the gateway, verified on a fresh diary."""
+        now = mobile.now_ms()
+        day = mobile.day_number(date.today())
+
+        def build(tx):
+            self._factory.fill_database_food(
+                tx.activeFoods.add(),
+                [tx.activeFoodServings.add() for _ in food["options"]],
+                food, now_ms=now, day=day)
+
+        def verify(d: Diary) -> bool:
+            fresh = d.food(food["uid"])
+            if fresh is None:
+                return False
+            want, got = food["per_base"].get("calories"), fresh["per_base"].get("calories")
+            return want is None or got is None or abs(want - got) < 0.01
+
+        self._send(build, verify)
+
     def edit_food(self, food_id: str, nutrients: dict[str, float] | None = None,
                   add_servings: list[tuple[float, str]] | None = None) -> dict:
-        """Back the food up, then refuse: food saves are not yet possible
-        on the mobile backend (the gateway's ActiveFoods write shape is
-        unverified, and the old web service had no saveFood at all). The
-        food is never changed by this call."""
+        """Edit a food's stored nutrients (per base unit) and/or add
+        serving sizes, through the gateway. The food is backed up first
+        (see backup_food); existing logged entries keep the nutrients
+        they were recorded with — the edit changes the food's stored
+        definition, which is what new logs and the app use."""
         backup = self.backup_food(food_id)
-        raise LoseItError(
-            "LoseIt can't save foods through the mobile backend yet: the "
-            "gateway's food-write shape is unverified, so no edit was "
-            f"attempted. A backup of the food was written to {backup['backup']}.")
+        food_id = backup["food_id"]
+        food = self._food_model(food_id)
+        updated = dict(food)
+        updated["per_base"] = dict(food["per_base"])
+        updated["ext_per_base"] = dict(food.get("ext_per_base") or {})
+        for key, value in (nutrients or {}).items():
+            if key in updated["per_base"] or key in NUTRIENT_KEYS:
+                updated["per_base"][key] = float(value)
+            else:
+                updated["ext_per_base"][key] = float(value)
+        options = [dict(o) for o in food["options"]]
+        diary = self._diary()
+        for amount, unit in (add_servings or []):
+            measure_id = find_measure(unit, diary)
+            name, plural = diary.measure_name(measure_id)
+            if any(o["measure_id"] == measure_id for o in options):
+                continue   # the food already offers this measure
+            base_units = None
+            for other in options:
+                grams = self._GRAMS_PER_UNIT.get(other["measure_id"])
+                if measure_id in self._GRAMS_PER_UNIT and grams is not None and other["quantity"]:
+                    per_gram = other["base_units"] / (other["quantity"] * grams)
+                    base_units = amount * self._GRAMS_PER_UNIT[measure_id] * per_gram
+                    break
+            if base_units is None:
+                raise LoseItError(
+                    f"Can't add a {name} serving to {food['name']!r}: its size "
+                    "relative to the food's existing servings can't be derived "
+                    "(no shared or weight-based measure). Nothing was changed "
+                    f"beyond the backup at {backup['backup']}.")
+            options.append({"measure_id": measure_id, "name": name, "plural": plural,
+                            "quantity": float(amount), "base_units": base_units})
+        updated["options"] = options
+        self._send_food_model(updated)
+        return {"food_id": food_id, "name": food["name"], "backup": backup["backup"],
+                "nutrients_set": dict(nutrients or {}),
+                "servings": [f"{o['quantity']:g} {o['name']}" for o in options]}
 
     def restore_food(self, backup_path: str) -> dict:
-        """Food restores are not yet possible on the mobile backend (see
-        edit_food); nothing is written."""
-        raise LoseItError(
-            "LoseIt can't save foods through the mobile backend yet: the "
-            "gateway's food-write shape is unverified, so the restore was "
-            "not attempted.")
+        """Write a food backup (from backup_food) back through the
+        gateway. The food's current state is backed up first."""
+        from pathlib import Path
+        payload = json.loads(Path(backup_path).read_text())
+        saved = payload["food"]
+        row = saved.get("active_food") or {}
+        food_id = payload["food_id"]
+        current = self.backup_food(food_id)
+        uid = bytes.fromhex(food_id)
+        model = {
+            "food_id": food_id, "uid": uid,
+            "name": row.get("Name") or saved.get("name") or "Food",
+            "brand": row.get("ProductName") or "",
+            "category": row.get("Image") or "",
+            "product_type": row.get("ProductType") or 0,
+            "usda": row.get("UsdaNum"),
+            "default_measure_id": row.get("MeasureId"),
+            "per_base": dict(saved.get("per_base_nutrients") or {}),
+            "ext_per_base": dict(saved.get("ext_per_base_nutrients") or {}),
+            "options": [dict(o) for o in saved.get("serving_options") or []],
+            "row": None, "source": "restore",
+        }
+        if not model["options"]:
+            raise LoseItError(f"Backup {backup_path} has no serving sizes to restore.")
+        self._send_food_model(model)
+        return {"food_id": food_id, "name": model["name"],
+                "restored_from": str(backup_path), "backup": current["backup"]}
 
     # ── recipes ──
     def _recipe_dict(self, diary: Diary, row: dict, ingredients: bool = True) -> dict:
@@ -563,6 +694,11 @@ class LoseItAPI:
                     totals[key] += float(value)
         per_serving = {k: v / servings for k, v in totals.items()}
         icon = row.get("ImageName") or ""
+        if not icon:
+            # App-era recipes carry the icon on their ActiveFood instead
+            food = diary.food(row["UniqueId"])
+            if food and food.get("category") and food["category"] != "Recipe":
+                icon = food["category"]
         if icon == "Recipe":
             icon = ""
         out = {
@@ -645,25 +781,188 @@ class LoseItAPI:
         diary = self._diary()
         return self._recipe_dict(diary, self._resolve_recipe(ref, all_versions))
 
+    def _recipe_targets(self, ref: str, all_versions: bool) -> list[dict]:
+        row = self._resolve_recipe(ref, all_versions)
+        if not all_versions:
+            return [row]
+        diary = self._diary()
+        return [r for r in diary.recipe_rows(include_deleted=True)
+                if r["Name"] == row["Name"]]
+
     def delete_recipe(self, ref: str, all_versions: bool = False) -> dict:
-        raise LoseItError(
-            "Recipe deletes are not supported on the mobile backend yet: "
-            "the gateway's recipe write shape is unverified, so nothing "
-            "was deleted.")
+        """Tombstone a recipe (and its ingredients) through the gateway;
+        with all_versions, every version under the same name. The
+        recipe's ActiveFood is hidden (visible=False) in the same
+        bundle. Returns the last state of the primary target."""
+        targets = self._recipe_targets(ref, all_versions)
+        diary = self._diary()
+        now = mobile.now_ms()
+        ingredients = {r["UniqueId"]: diary.recipe_ingredients(r["UniqueId"])
+                       for r in targets}
+        foods = {r["UniqueId"]: diary.food(r["UniqueId"]) for r in targets}
+
+        def build(tx):
+            for row in targets:
+                uid = row["UniqueId"]
+                recipe = tx.recipes.add()
+                self._factory.fill_recipe(
+                    recipe, name=row["Name"], recipe_uid=uid,
+                    servings=float(row.get("EditingQuantity") or 1.0),
+                    notes=row.get("Notes") or "", icon=row.get("ImageName") or "",
+                    brand=row.get("Brand") or "", now_ms=now, deleted=True,
+                    created_ms=int(row["Created"]) if row.get("Created") else None,
+                    portion_quantity=float(row.get("PortionQuantity") or 1.0),
+                    portion_measure_id=int(row.get("PortionMeasureId") or 31),
+                    recipe_measure_id=int(row.get("RecipeMeasureId") or 31))
+                for ing in ingredients[uid]:
+                    food = diary.food(ing["FoodUniqueId"])
+                    if food is None:
+                        continue
+                    proto = tx.recipeIngredients.add()
+                    self._factory.fill_recipe_ingredient(
+                        proto, food, recipe_uid=uid, ingredient_uid=ing["UniqueId"],
+                        quantity=float(ing["Quantity"]),
+                        measure_id=int(ing.get("MeasureId") or 31),
+                        name=ing.get("MeasureName") or "Serving",
+                        plural=ing.get("MeasureNamePlural") or ing.get("MeasureName") or "Servings",
+                        base_units=float(ing.get("BaseUnits") or ing["Quantity"]),
+                        totals={key: (float(ing[col]) if ing.get(col) is not None
+                                      and ing[col] >= 0 else None)
+                                for col, key, _, _ in mobile.NUTRIENT_COLUMNS},
+                        now_ms=now, deleted=True)
+                food = foods[uid]
+                if food is not None:
+                    active = tx.activeFoods.add()
+                    self._factory.fill_database_food(active, [], food, now_ms=now,
+                                                     day=mobile.day_number(date.today()))
+                    active.visible = False
+
+        def verify(d: Diary) -> bool:
+            return all(r.get("Deleted") for r in
+                       (next((x for x in d.recipe_rows(include_deleted=True)
+                              if x["UniqueId"] == t["UniqueId"]), None)
+                        for t in targets))
+
+        self._send(build, verify)
+        return {"deleted": {"recipe_id": targets[0]["UniqueId"].hex(),
+                            "name": targets[0]["Name"]},
+                "versions_deleted": len(targets)}
 
     def create_recipe(self, name: str, servings: float, instructions: str,
                       items: list[Item], icon: str | None = None,
                       auto_icon: bool = True) -> dict:
-        raise LoseItError(
-            "Recipe creation is not supported on the mobile backend yet: "
-            "the gateway's recipe write shape is unverified, so nothing "
-            "was created.")
+        """Create a recipe through the gateway: one bundle with the
+        Recipe, its RecipeIngredients, and the recipe's own ActiveFood
+        (per-serving nutrients) so it can be searched and logged like
+        any food. Ingredients are log-style items, resolved and sized
+        before anything is written."""
+        if servings <= 0:
+            raise ValueError("A recipe needs a positive number of servings")
+        if not items:
+            raise ValueError("A recipe needs at least one ingredient")
+        plans = self.plan_items(items, "snacks", date.today())
+        totals: dict[str, float | None] = {}
+        ext_totals: dict[str, float] = {}
+        for plan in plans:
+            for key, value in plan["sized"]["totals"].items():
+                if key == "ext":
+                    for ekey, evalue in value.items():
+                        ext_totals[ekey] = ext_totals.get(ekey, 0.0) + evalue
+                elif value is not None:
+                    totals[key] = (totals.get(key) or 0.0) + value
+        per_serving = {k: (v / servings if v is not None else None)
+                       for k, v in totals.items()}
+        if per_serving.get("calories") is None:
+            raise ValueError("The ingredients have no nutrition data to build a recipe from")
+        if icon is None and auto_icon:
+            picked = self.pick_icon(name)
+            icon = picked["icon"] if picked else None
+        icon = icon or "Recipe"
+        recipe_uid = mobile.new_entry_uid()
+        now = mobile.now_ms()
+        day = mobile.day_number(date.today())
+        diary = self._diary()
+        recipe_model = {
+            "food_id": recipe_uid.hex(), "uid": recipe_uid, "name": name,
+            "brand": "", "category": icon, "product_type": 0, "usda": None,
+            "default_measure_id": 31,
+            "per_base": per_serving,
+            "ext_per_base": {k: v / servings for k, v in ext_totals.items()},
+            "options": [{"measure_id": 31, "name": "Serving", "plural": "Servings",
+                         "quantity": 1.0, "base_units": 1.0}],
+            "row": None, "source": "recipe",
+        }
+
+        def build(tx):
+            for plan in plans:
+                food = plan["food"]
+                if food.get("source") == "fitnow" and diary.food(food["uid"]) is None:
+                    self._factory.fill_database_food(
+                        tx.activeFoods.add(),
+                        [tx.activeFoodServings.add() for _ in food["options"]],
+                        food, now_ms=now, day=day)
+            self._factory.fill_recipe(
+                tx.recipes.add(), name=name, recipe_uid=recipe_uid,
+                servings=float(servings), notes=instructions or "", icon=icon,
+                now_ms=now, created_ms=now)
+            for plan in plans:
+                sized = plan["sized"]
+                self._factory.fill_recipe_ingredient(
+                    tx.recipeIngredients.add(), plan["food"], recipe_uid=recipe_uid,
+                    ingredient_uid=mobile.new_entry_uid(),
+                    quantity=sized["quantity"], measure_id=sized["measure_id"],
+                    name=sized["measure_name"], plural=sized["measure_plural"],
+                    base_units=sized["base_units"], totals=sized["totals"],
+                    now_ms=now)
+            self._factory.fill_database_food(
+                tx.activeFoods.add(), [tx.activeFoodServings.add()],
+                recipe_model, now_ms=now, day=day)
+
+        def verify(d: Diary) -> bool:
+            row = next((r for r in d.recipe_rows() if r["UniqueId"] == recipe_uid), None)
+            return bool(row) and d.food(recipe_uid) is not None
+
+        self._send(build, verify)
+        return self.get_recipe(recipe_uid.hex())
 
     def set_recipe_icon(self, ref: str, icon: str, all_versions: bool = False) -> dict:
-        raise LoseItError(
-            "Recipe icon changes are not supported on the mobile backend "
-            "yet: the gateway's recipe write shape is unverified, so "
-            "nothing was changed.")
+        """Set a recipe's icon: the Recipe's imageName and its
+        ActiveFood's image are updated together (both carry the icon
+        in the app's data; see the recipe rows in the snapshot)."""
+        targets = self._recipe_targets(ref, all_versions)
+        diary = self._diary()
+        previous = self._recipe_dict(diary, targets[0])["icon"]
+        now = mobile.now_ms()
+        day = mobile.day_number(date.today())
+
+        def build(tx):
+            for row in targets:
+                uid = row["UniqueId"]
+                self._factory.fill_recipe(
+                    tx.recipes.add(), name=row["Name"], recipe_uid=uid,
+                    servings=float(row.get("EditingQuantity") or 1.0),
+                    notes=row.get("Notes") or "", icon=icon,
+                    brand=row.get("Brand") or "", now_ms=now,
+                    created_ms=int(row["Created"]) if row.get("Created") else None,
+                    portion_quantity=float(row.get("PortionQuantity") or 1.0),
+                    portion_measure_id=int(row.get("PortionMeasureId") or 31),
+                    recipe_measure_id=int(row.get("RecipeMeasureId") or 31))
+                food = diary.food(uid)
+                if food is not None:
+                    updated = dict(food)
+                    updated["category"] = icon
+                    self._factory.fill_database_food(
+                        tx.activeFoods.add(), [], updated, now_ms=now, day=day)
+
+        def verify(d: Diary) -> bool:
+            return all(next((r for r in d.recipe_rows(include_deleted=True)
+                             if r["UniqueId"] == t["UniqueId"]), {}).get("ImageName") == icon
+                       for t in targets)
+
+        self._send(build, verify)
+        out = self.get_recipe(targets[0]["UniqueId"].hex(), all_versions)
+        out["previous_icon"] = previous
+        return out
 
     def pick_icon(self, name: str) -> dict | None:
         """Auto-pick an icon for a food/recipe name (see client.icons)."""
@@ -1297,6 +1596,48 @@ class LoseItAPI:
                              mobile.day_number(end))
         return [{"date": mobile.day_date(r["Date"]).isoformat(),
                  "weight": round(float(r["Weight"]), 1)} for r in rows]
+
+    def log_weight(self, weight: float, target_date: date | None = None) -> dict:
+        """Record a weigh-in (upsert by date — RecordedWeights is keyed
+        by date; see opus-api-findings.md §2)."""
+        if weight <= 0:
+            raise ValueError("Weight must be positive")
+        day_date_ = target_date or date.today()
+        day = mobile.day_number(day_date_)
+        now = mobile.now_ms()
+
+        def build(tx):
+            self._factory.fill_recorded_weight(
+                tx.recordedWeights.add(), day=day, weight=float(weight), now_ms=now)
+
+        def verify(d: Diary) -> bool:
+            rows = d.weights(day, day)
+            return bool(rows) and abs(float(rows[0]["Weight"]) - float(weight)) < 0.001
+
+        self._send(build, verify)
+        return {"date": day_date_.isoformat(), "weight": round(float(weight), 1)}
+
+    def delete_weight(self, target_date: date | None = None) -> dict:
+        """Delete a day's weigh-in (tombstone by date)."""
+        day_date_ = target_date or date.today()
+        day = mobile.day_number(day_date_)
+        diary = self._diary()
+        rows = diary.weights(day, day)
+        if not rows:
+            raise LookupError(f"No weigh-in recorded on {day_date_.isoformat()}")
+        now = mobile.now_ms()
+
+        def build(tx):
+            self._factory.fill_recorded_weight(
+                tx.recordedWeights.add(), day=day,
+                weight=float(rows[0]["Weight"]), now_ms=now, deleted=True)
+
+        def verify(d: Diary) -> bool:
+            return not d.weights(day, day)
+
+        self._send(build, verify)
+        return {"date": day_date_.isoformat(), "deleted": True,
+                "weight": round(float(rows[0]["Weight"]), 1)}
 
 
 def _alt(r: dict) -> dict:

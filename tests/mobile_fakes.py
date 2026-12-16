@@ -261,6 +261,27 @@ class FakeGateway:
                 con.execute("INSERT OR REPLACE INTO ActiveFoodServings VALUES (?,?,?,?,?,?)",
                             (mobile.new_entry_uid(), sv.foodUniqueId, sv.measureId,
                              sv.quantity, sv.baseMultiplier, 1 if sv.deleted else 0))
+            for r in tx.recipes:
+                con.execute("INSERT OR REPLACE INTO Recipes VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                            (r.uniqueId, r.name, r.brand, r.imageName,
+                             1 if r.deleted else 0, r.created or None, r.editingQuantity,
+                             r.recipeMeasureId, r.portionQuantity, r.portionMeasureId,
+                             r.notes))
+            for ing in tx.recipeIngredients:
+                size, nut = ing.foodServing.servingSize, ing.foodServing.nutrients
+                values = {c: getattr(nut, f) for c, _k, f, _m in NUTRIENT_COLUMNS}
+                con.execute(
+                    f"INSERT OR REPLACE INTO RecipeIngredients (UniqueId, RecipeUniqueId, "
+                    f"FoodUniqueId, Quantity, MeasureName, Deleted, {', '.join(_NUT_COLS)}) "
+                    f"VALUES (?, ?, ?, ?, ?, ?, {', '.join('?' * len(_NUT_COLS))})",
+                    (ing.uniqueId, ing.recipeUniqueId, ing.foodUniqueId, size.quantity,
+                     size.measure.name, 1 if ing.deleted else 0,
+                     *[values[c] for c in _NUT_COLS]))
+            for w in tx.recordedWeights:
+                con.execute("DELETE FROM RecordedWeights WHERE Date=?", (w.date,))
+                if not w.deleted:
+                    con.execute("INSERT INTO RecordedWeights VALUES (?, ?, ?, 0)",
+                                (mobile.new_entry_uid(), w.date, w.weight))
         con.commit()
         con.close()
         self.token += 1

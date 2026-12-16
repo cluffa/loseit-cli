@@ -162,3 +162,21 @@ def test_pulled_tombstone_and_custom_food_apply(store, tmp_path):
         assert food["options"] and food["options"][0]["measure_id"] == 31
     finally:
         con.close()
+
+
+def test_ensure_never_serves_another_accounts_snapshot(store, tmp_path):
+    """A fresh-but-foreign snapshot (bound to a different user id) must
+    be treated as stale: ensure() re-downloads instead of serving it.
+    Regression: a fixture-bound snapshot once sat in the real session
+    directory inside its TTL and reads silently used the wrong data."""
+    store, srv = store
+    path = store.ensure()
+    meta = json.loads((tmp_path / "snapshot-meta.json").read_text())
+    meta["user_id"] = 999999   # bind the snapshot to someone else
+    (tmp_path / "snapshot-meta.json").write_text(json.dumps(meta))
+    downloads = srv.downloads
+    again = store.ensure()
+    assert again == path
+    assert srv.downloads == downloads + 1       # it re-downloaded
+    meta = json.loads((tmp_path / "snapshot-meta.json").read_text())
+    assert meta["user_id"] == 4242

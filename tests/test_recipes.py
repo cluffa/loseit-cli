@@ -44,12 +44,37 @@ def test_get_recipe_missing(api):
         api.get_recipe("no such recipe")
 
 
-def test_recipe_writes_not_supported_yet(api):
-    """Recipe writes stay refused until the gateway's recipe transaction
-    shape is verified on the test account — no silent GWT-era behavior."""
-    with pytest.raises(LoseItError, match="not supported"):
-        api.delete_recipe("frosting")
-    with pytest.raises(LoseItError, match="not supported"):
+def test_create_recipe(api):
+    from loseit.client.parse import parse_item
+    items = [parse_item("8 ounces cream cheese"), parse_item("2 cups granulated sugar")]
+    r = api.create_recipe("Test Frosting", 18, "Beat until smooth.", items,
+                          icon="Cream", auto_icon=False)
+    assert r["name"] == "Test Frosting"
+    assert r["icon"] == "Cream"
+    assert r["servings"] == 18.0
+    assert r["calories_per_serving"] == round((800.0 + 1440.0) / 18, 1)
+    assert len(r["ingredients"]) == 2
+    # The recipe is a loggable food now
+    info = api.get_food(r["recipe_id"][:8])
+    assert info["name"] == "Test Frosting"
+    logged = api.log_food(r["recipe_id"], servings=1, meal_type="snacks")
+    assert logged["calories"] == round((800.0 + 1440.0) / 18, 1)
+
+
+def test_create_recipe_needs_ingredients(api):
+    with pytest.raises(ValueError):
         api.create_recipe("X", 4, "", [])
-    with pytest.raises(LoseItError, match="not supported"):
-        api.set_recipe_icon("frosting", "Cake")
+
+
+def test_delete_recipe(api):
+    out = api.delete_recipe("frosting")
+    assert out["deleted"]["name"] == "Classic Cream Cheese Frosting"
+    assert api.list_recipes() == []
+    assert len(api.list_recipes(all_versions=True)) == 1   # tombstone kept as a version
+
+
+def test_set_recipe_icon(api):
+    out = api.set_recipe_icon("frosting", "Cake")
+    assert out["icon"] == "Cake"
+    assert out["previous_icon"] == "Cream"
+    assert api.get_recipe("frosting")["icon"] == "Cake"

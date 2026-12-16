@@ -656,7 +656,11 @@ class SnapshotStore:
         fetched = self._fetched_at()
         if (self.path.exists() and fetched is not None
                 and datetime.now(timezone.utc) - fetched < max_age):
-            return self.path
+            # A snapshot bound to a different account is never served,
+            # however fresh — it does not describe this session's data.
+            user_id = self._session_user_id()
+            if user_id is None or self._read_meta().get("user_id") == user_id:
+                return self.path
         return self.refresh()
 
     def apply_local(self, transactions) -> None:
@@ -789,20 +793,33 @@ class Diary:
         entries = self._con.execute(
             "SELECT * FROM FoodLogEntries WHERE FoodUniqueId=? AND Deleted=0 "
             "AND BaseUnits > 0 ORDER BY Date DESC LIMIT 60", (uid,)).fetchall()
+        # The ActiveFoods row's LastServing* nutrients are the food's
+        # current stored definition — what the app displays and what an
+        # in-app food edit changes — so they win wherever present;
+        # logged-entry medians fill the gaps.
+        last_base = row.get("LastServingBaseUnits") or 0
         for col, key, _, _ in NUTRIENT_COLUMNS:
-            samples = [r[col] / r["BaseUnits"] for r in entries
-                       if r[col] is not None and r[col] >= 0]
-            value = _median(samples)
-            if value is None and row.get("LastServingBaseUnits"):
+            value = None
+            if last_base:
                 last = row.get(f"LastServing{col}")
                 if last is not None and last >= 0:
-                    value = last / row["LastServingBaseUnits"]
+                    value = last / last_base
+            if value is None:
+                samples = [r[col] / r["BaseUnits"] for r in entries
+                           if r[col] is not None and r[col] >= 0]
+                value = _median(samples)
             per_base[key] = value
         ext_per_base: dict[str, float] = {}
         for col, key in EXT_NUTRIENT_COLUMNS:
-            samples = [r[col] / r["BaseUnits"] for r in entries
-                       if r[col] is not None and r[col] >= 0]
-            value = _median(samples)
+            value = None
+            if last_base:
+                last = row.get(f"LastServing{col}")
+                if last is not None and last >= 0:
+                    value = last / last_base
+            if value is None:
+                samples = [r[col] / r["BaseUnits"] for r in entries
+                           if r[col] is not None and r[col] >= 0]
+                value = _median(samples)
             if value is not None:
                 ext_per_base[key] = value
         options = []
@@ -1010,6 +1027,9 @@ class EntryFactory:
         self._named_cls = type(tx.customFoods.add())
         self._active_food_cls = type(tx.activeFoods.add())
         self._serving_row_cls = type(tx.activeFoodServings.add())
+        self._recipe_cls = type(tx.recipes.add())
+        self._ingredient_cls = type(tx.recipeIngredients.add())
+        self._weight_cls = type(tx.recordedWeights.add())
 
     def new_entry(self):
         return self._entry_cls()
@@ -1025,6 +1045,74 @@ class EntryFactory:
 
     def new_serving_row(self):
         return self._serving_row_cls()
+
+    def new_recipe(self):
+        return self._recipe_cls()
+
+    def new_recipe_ingredient(self):
+        return self._ingredient_cls()
+
+    def new_recorded_weight(self):
+        return self._weight_cls()
+
+    def fill_recipe(self, recipe, *, name: str, recipe_uid: bytes,
+                    servings: float, notes: str, icon: str, brand: str = "",
+                    now_ms: int, deleted: bool = False,
+                    created_ms: int | None = None,
+                    portion_quantity: float = 1.0, portion_measure_id: int = 31,
+                    recipe_measure_id: int = 31) -> None:
+        """Fill a Recipe message (create / edit / tombstone are the same
+        full-object upsert; see opus-api-findings.md §1)."""
+        recipe.id = -1
+        recipe.name = name
+        recipe.visible = True
+        recipe.uniqueId = recipe_uid
+        recipe.deleted = deleted
+        recipe.locallyMigratedRecord = False
+        recipe.lastUpdated = now_ms
+        recipe.editingQuantity = float(servings)
+        recipe.recipeMeasureId = recipe_measure_id
+        recipe.portionQuantity = float(portion_quantity)
+        recipe.portionMeasureId = portion_measure_id
+        recipe.notes = notes or ""
+        if created_ms is not None:
+            recipe.created = created_ms
+        recipe.imageName = icon or ""
+        recipe.brand = brand or ""
+        recipe.isCustom = True
+
+    def fill_recipe_ingredient(self, ing, food: dict, *, recipe_uid: bytes,
+                               ingredient_uid: bytes, quantity: float,
+                               measure_id: int, name: str, plural: str,
+                               base_units: float, totals: dict,
+                               now_ms: int, deleted: bool = False) -> None:
+        ing.id = -1
+        ing.recipeId = -1
+        _fill_food(ing.foodIdentifier, food)
+        size = ing.foodServing.servingSize
+        size.displayName = display_name(quantity, name, plural)
+        size.baseUnits = base_units
+        size.quantity = quantity
+        size.measure.measureId = measure_id
+        size.measure.name = name
+        size.measure.pluralName = plural or name
+        size.isDefault = True
+        _fill_nutrients(ing.foodServing.nutrients, totals, base_units)
+        ing.uniqueId = ingredient_uid
+        ing.foodUniqueId = food["uid"]
+        ing.recipeUniqueId = recipe_uid
+        ing.deleted = deleted
+        ing.locallyMigratedRecord = False
+        ing.lastUpdated = now_ms
+
+    def fill_recorded_weight(self, w, *, day: int, weight: float,
+                             now_ms: int, deleted: bool = False) -> None:
+        """A weigh-in upsert (RecordedWeights is keyed by date; see
+        opus-api-findings.md §2)."""
+        w.date = int(day)
+        w.weight = float(weight)
+        w.lastUpdated = now_ms
+        w.deleted = deleted
 
     def fill_custom_food(self, named, active, serving_row, *, name: str,
                          brand: str, category: str, food_uid: bytes,
