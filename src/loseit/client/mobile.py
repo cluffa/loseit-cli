@@ -834,6 +834,20 @@ class Diary:
                 "quantity": float(s["Quantity"]),
                 "base_units": float(s["BaseMultiplier"]),
             })
+        # LastServing* records an actual logged conversion for the
+        # food's own measure (quantity -> base units). Servings rows
+        # can disagree with it (stale app-edit artifacts do — the
+        # CarbMaster milk row claims 4 fl oz = 8 base units while its
+        # logged history says 14 fl oz = 3.5). Actual history wins.
+        last_qty = row.get("LastServingQuantity") or 0
+        if last_base and last_qty and row.get("MeasureId"):
+            implied = last_base / last_qty   # base units per 1 unit
+            for option in options:
+                if option["measure_id"] != row["MeasureId"]:
+                    continue
+                current = option["base_units"] / option["quantity"]
+                if abs(current - implied) > 0.01 * max(1.0, implied):
+                    option["base_units"] = option["quantity"] * implied
         return {
             "food_id": uid.hex(),
             "uid": uid,
