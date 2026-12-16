@@ -1722,6 +1722,8 @@ def _demote_implausible(choice: dict, fits: list[dict]) -> tuple[dict, str | Non
     for cand in fits:
         if cand is choice or not cand.get("calories") or not cand.get("amount"):
             continue
+        if cand.get("unit_used") != choice["unit_used"]:
+            continue   # per-unit rates are only comparable within one unit
         if 0.6 * median <= cand["calories"] / cand["amount"] <= 2.5 * median:
             warning = (f"skipped {choice['name']} ({per:g} cal per {choice['unit_used']}) — "
                        f"implausibly {direction} next to similar foods (~{median:g}); "
