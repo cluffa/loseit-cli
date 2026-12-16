@@ -180,3 +180,28 @@ def test_ensure_never_serves_another_accounts_snapshot(store, tmp_path):
     assert srv.downloads == downloads + 1       # it re-downloaded
     meta = json.loads((tmp_path / "snapshot-meta.json").read_text())
     assert meta["user_id"] == 4242
+
+
+def test_last_serving_conversion_beats_stale_servings_row(tmp_path):
+    """Regression (production CarbMaster milk): the ActiveFoodServings
+    row claimed 4 fl oz = 8 base units while the food's logged history
+    (LastServing 14 fl oz = 3.5 base units, 140 cal) says 0.25 per
+    fl oz. Diary must trust the logged conversion: 12 fl oz = 120 cal,
+    not 960."""
+    import sqlite3 as _sq
+    db = tmp_path / "prod.sqlite"
+    build_fixture_db(db)
+    con = _sq.connect(db); con.row_factory = _sq.Row
+    milk = bytes.fromhex(MILK_ID)
+    # The fixture schema predates these columns; the real one has them.
+    con.execute("ALTER TABLE ActiveFoods ADD COLUMN LastServingQuantity REAL")
+    con.execute("UPDATE ActiveFoodServings SET Quantity=4.0, BaseMultiplier=8.0 "
+                "WHERE FoodUniqueId=? AND MeasureId=10", (milk,))
+    con.execute("UPDATE ActiveFoods SET MeasureId=10, MeasureName='Fluid ounce', "
+                "LastServingQuantity=14.0, LastServingBaseUnits=3.5, "
+                "LastServingCalories=140.0 WHERE UniqueId=?", (milk,))
+    con.commit()
+    food = Diary(con).food(milk)
+    option = next(o for o in food["options"] if o["measure_id"] == 10)
+    assert option["base_units"] == option["quantity"] * 0.25
+    assert food["per_base"]["calories"] * option["base_units"] == 40.0  # per 4 fl oz
