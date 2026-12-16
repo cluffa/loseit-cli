@@ -85,6 +85,61 @@ class TestCLI:
         assert "0.1.0" in result.output
 
 
+class TestHumanFormatters:
+    """The human (non-JSON) output paths for food-edit / food-restore /
+    recipe-create read keys the API actually returns. They used to read
+    a shape that never existed, so each command crashed with KeyError
+    AFTER its write had landed (and the crash was disguised as
+    'not found'). Regression tests: stub the API with the real return
+    shapes and require a clean exit."""
+
+    @pytest.fixture(autouse=True)
+    def human_mode(self, monkeypatch):
+        monkeypatch.setenv("LOSEIT_OUTPUT", "human")
+
+    def _stub_api(self, monkeypatch, **methods):
+        import loseit.client.api as api_mod
+
+        class Stub:
+            pass
+
+        for name, fn in methods.items():
+            setattr(Stub, name, lambda self, *a, _fn=fn, **k: _fn(*a, **k))
+        monkeypatch.setattr(api_mod, "LoseItAPI", Stub)
+
+    def test_food_edit_human(self, runner, monkeypatch):
+        self._stub_api(monkeypatch, edit_food=lambda *a, **k: {
+            "food_id": "x", "name": "Some Food", "backup": "/tmp/b.json",
+            "nutrients_set": {"fat_g": 0.0}, "servings": ["1 Serving"]})
+        from loseit.cli.main import main
+        result = runner.invoke(main, ["food-edit", "abcd1234", "--set", "fat_g=0"])
+        assert result.exit_code == 0, result.output
+        assert "Some Food" in result.output and "Backup" in result.output
+
+    def test_food_restore_human(self, runner, monkeypatch):
+        self._stub_api(monkeypatch, restore_food=lambda *a, **k: {
+            "food_id": "x", "name": "Some Food", "restored_from": "/tmp/old.json",
+            "backup": "/tmp/b.json"})
+        from loseit.cli.main import main
+        result = runner.invoke(main, ["food-restore", "/tmp/old.json"])
+        assert result.exit_code == 0, result.output
+        assert "Restored Some Food" in result.output
+
+    def test_recipe_create_human(self, runner, monkeypatch):
+        self._stub_api(monkeypatch, create_recipe=lambda *a, **k: {
+            "recipe_id": "0123456789abcdef", "name": "Test Frosting",
+            "servings": 18.0, "serving_unit": "Serving",
+            "calories_per_serving": 124.4,
+            "ingredients": [{"amount": 8.0, "unit": "Ounce",
+                             "name": "Cream Cheese", "calories": 800.0}],
+            "icon_pick": {"icon": "Cake", "source": "auto", "confidence": 0.9}})
+        from loseit.cli.main import main
+        result = runner.invoke(main, ["recipe-create", "Test Frosting",
+                                      "8 ounces cream cheese"])
+        assert result.exit_code == 0, result.output
+        assert "Test Frosting" in result.output and "icon: Cake" in result.output
+
+
 class TestLoginExportImport:
     @pytest.fixture(autouse=True)
     def isolated_session(self, tmp_path, monkeypatch):

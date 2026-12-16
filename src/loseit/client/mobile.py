@@ -110,6 +110,13 @@ class LoseItError(RuntimeError):
     """The LoseIt server rejected a call, or a write did not verify."""
 
 
+class SyncConflictError(LoseItError):
+    """The gateway rejected a write bundle with HTTP 409: the account
+    state moved past the sync token the bundle was based on (a change
+    was made in the app or on another device). The write was NOT
+    applied; refresh and rebuild before retrying."""
+
+
 class LoseItAuthError(LoseItError):
     """The session is expired or rejected; the user must log in again."""
 
@@ -320,8 +327,8 @@ class MobileClient:
         if resp.status_code == 401:
             raise LoseItAuthError("The gateway rejected the session (HTTP 401).")
         if resp.status_code == 409:
-            raise LoseItError("Gateway sync conflict (HTTP 409); the account state "
-                              "changed elsewhere — re-read before writing.")
+            raise SyncConflictError("Gateway sync conflict (HTTP 409); the account state "
+                                    "changed elsewhere — re-read before writing.")
         if resp.status_code == 429:
             raise LoseItError("Gateway rate-limited the request (HTTP 429); stop and retry later.")
         if resp.status_code != 200:
@@ -368,12 +375,21 @@ class MobileClient:
         new_token = message.syncToken if message.HasField("syncToken") else None
         return list(message.transactionsToSync), new_token
 
-    def send_bundle(self, build) -> tuple[list[int], int | None]:
-        """Bootstrap a fresh token, POST one bundle built by `build(bundle)`,
-        and return (acked transaction ids, new syncToken). Raises
-        LoseItError on any non-200 (handled in _gateway_post)."""
+    def send_bundle(self, build, token: int | None = None) -> tuple[list[int], int | None]:
+        """POST one bundle built by `build(bundle)` and return (acked
+        transaction ids, new syncToken). Raises LoseItError on any
+        non-200 (handled in _gateway_post).
+
+        `token` is the sync token the write was based on — normally the
+        local snapshot's stored token. Sending it (instead of always
+        bootstrapping the head token) is what lets the gateway's
+        conflict check work: if the account changed after that token,
+        the POST is rejected with HTTP 409 (SyncConflictError) instead
+        of silently overwriting the newer state. With token=None the
+        head token is bootstrapped (no conflict detection)."""
         session = self.session()
-        token = self.bootstrap_token()
+        if token is None:
+            token = self.bootstrap_token()
         req = proto_classes()["request"]()
         req.databaseUserId = session.user_id
         if token:
@@ -488,7 +504,8 @@ def apply_transactions(con: sqlite3.Connection, transactions) -> dict:
         if tx.clearTables:
             raise SyncResetNeeded("sync requested clearTables")
         for entry in tx.foodLogEntries:
-            _put_row(con, "FoodLogEntries", _entry_row_from_proto(entry))
+            _put_row(con, "FoodLogEntries", _entry_row_from_proto(entry),
+                    delete_keys=("UniqueId",))
             counts["FoodLogEntries"] = counts.get("FoodLogEntries", 0) + 1
         for ev in tx.entityValues:
             _put_row(con, "EntityValues", {
@@ -516,7 +533,7 @@ def apply_transactions(con: sqlite3.Connection, transactions) -> dict:
             }
             for col, value in _proto_nutrient_values(nut).items():
                 row[f"LastServing{col}"] = value
-            _put_row(con, "ActiveFoods", row)
+            _put_row(con, "ActiveFoods", row, delete_keys=("UniqueId",))
             counts["ActiveFoods"] = counts.get("ActiveFoods", 0) + 1
         for sv in tx.activeFoodServings:
             _put_row(con, "ActiveFoodServings", {
@@ -532,7 +549,7 @@ def apply_transactions(con: sqlite3.Connection, transactions) -> dict:
                 "UniqueId": cf.uniqueId, "Deleted": 1 if cf.deleted else 0,
                 "EditingQuantity": int(cf.editingQuantity),
                 "LocallyMigratedRecord": 1 if cf.locallyMigratedRecord else 0,
-                "LastUpdated": cf.lastUpdated})
+                "LastUpdated": cf.lastUpdated}, delete_keys=("UniqueId",))
             counts["CustomFoods"] = counts.get("CustomFoods", 0) + 1
         for w in tx.recordedWeights:
             _put_row(con, "RecordedWeights", {
@@ -562,7 +579,7 @@ def apply_transactions(con: sqlite3.Connection, transactions) -> dict:
                 "UniqueId": ex.uniqueId, "ExerciseUniqueId": ex.exercise.uniqueId,
                 "Deleted": deleted,
                 "LocallyMigratedRecord": 1 if ex.locallyMigratedRecord else 0,
-                "LastUpdated": ex.lastUpdated})
+                "LastUpdated": ex.lastUpdated}, delete_keys=("UniqueId",))
             counts["ExerciseLogEntries"] = counts.get("ExerciseLogEntries", 0) + 1
         for r in tx.recipes:
             _put_row(con, "Recipes", {
@@ -575,7 +592,7 @@ def apply_transactions(con: sqlite3.Connection, transactions) -> dict:
                 "PortionMeasureId": r.portionMeasureId, "Notes": r.notes,
                 "Created": r.created if r.HasField("created") else None,
                 "LocallyMigratedRecord": 1 if r.locallyMigratedRecord else 0,
-                "LastUpdated": r.lastUpdated})
+                "LastUpdated": r.lastUpdated}, delete_keys=("UniqueId",))
             counts["Recipes"] = counts.get("Recipes", 0) + 1
         for ing in tx.recipeIngredients:
             size, nut = ing.foodServing.servingSize, ing.foodServing.nutrients
@@ -592,7 +609,7 @@ def apply_transactions(con: sqlite3.Connection, transactions) -> dict:
                 "LastUpdated": ing.lastUpdated,
             }
             row.update(_proto_nutrient_values(nut))
-            _put_row(con, "RecipeIngredients", row)
+            _put_row(con, "RecipeIngredients", row, delete_keys=("UniqueId",))
             counts["RecipeIngredients"] = counts.get("RecipeIngredients", 0) + 1
         if len(tx.deleteByIds):
             counts["deleteByIds_skipped"] = (counts.get("deleteByIds_skipped", 0)
@@ -666,9 +683,16 @@ class SnapshotStore:
                               "ON FoodLogEntries(Date, Deleted)",
         "idx_local_afs_food": "CREATE INDEX idx_local_afs_food "
                               "ON ActiveFoodServings(FoodUniqueId, Deleted)",
-        "idx_local_af_uid": "CREATE INDEX idx_local_af_uid "
-                            "ON ActiveFoods(UniqueId)",
+        # (No ActiveFoods(UniqueId) index: UniqueId is that table's
+        # primary key in the real schema — verified Dec 16, 2026.)
     }
+
+    def sync_token(self) -> int | None:
+        """The sync token the local snapshot is based on — the token a
+        write bundle must carry for the gateway's conflict check to
+        mean anything."""
+        token = self._read_meta().get("sync_token")
+        return token if isinstance(token, int) else None
 
     def _ensure_indexes(self) -> None:
         try:
@@ -720,8 +744,10 @@ class SnapshotStore:
         finally:
             con.close()
 
-    def refresh(self) -> Path:
+    def refresh(self, force_download: bool = False) -> Path:
         user_id = self._session_user_id()
+        if force_download:
+            return self._download(user_id)
         meta = self._read_meta()
         if (self.path.exists() and user_id is not None
                 and meta.get("user_id") == user_id and meta.get("sync_token")):
