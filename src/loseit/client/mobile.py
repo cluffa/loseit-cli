@@ -652,6 +652,45 @@ class SnapshotStore:
         except Exception:
             return None
 
+    # The app's database ships without secondary indexes, so the read
+    # model's per-food lookups (FoodLogEntries by food, servings by
+    # food) full-scan ~16k rows per food — an all-foods search took
+    # ~30 s of pure SQLite time. The snapshot file is a local cache
+    # (never uploaded), so local-only indexes are safe; they are
+    # (re)created here whenever missing, e.g. after a fresh download
+    # replaced the file.
+    _INDEXES = {
+        "idx_local_fle_food": "CREATE INDEX idx_local_fle_food "
+                              "ON FoodLogEntries(FoodUniqueId, Deleted, Date)",
+        "idx_local_fle_date": "CREATE INDEX idx_local_fle_date "
+                              "ON FoodLogEntries(Date, Deleted)",
+        "idx_local_afs_food": "CREATE INDEX idx_local_afs_food "
+                              "ON ActiveFoodServings(FoodUniqueId, Deleted)",
+        "idx_local_af_uid": "CREATE INDEX idx_local_af_uid "
+                            "ON ActiveFoods(UniqueId)",
+    }
+
+    def _ensure_indexes(self) -> None:
+        try:
+            con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
+            try:
+                have = {r[0] for r in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'")}
+            finally:
+                con.close()
+            missing = [sql for name, sql in self._INDEXES.items() if name not in have]
+            if not missing:
+                return
+            con = sqlite3.connect(self.path)
+            try:
+                for sql in missing:
+                    con.execute(sql)
+                con.commit()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            pass   # indexes are an optimization; never break a read
+
     def ensure(self, max_age: timedelta = SNAPSHOT_TTL) -> Path:
         fetched = self._fetched_at()
         if (self.path.exists() and fetched is not None
@@ -660,8 +699,11 @@ class SnapshotStore:
             # however fresh — it does not describe this session's data.
             user_id = self._session_user_id()
             if user_id is None or self._read_meta().get("user_id") == user_id:
+                self._ensure_indexes()
                 return self.path
-        return self.refresh()
+        path = self.refresh()
+        self._ensure_indexes()
+        return path
 
     def apply_local(self, transactions) -> None:
         """Apply transactions this client itself just sent (and the
