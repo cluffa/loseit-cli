@@ -81,6 +81,28 @@ def api(monkeypatch, day_details):
     return api
 
 
+class TestGwtVersionRefresh:
+    def test_unchanged_version_surfaces_server_message(self, api, monkeypatch):
+        """When re-discovery finds the version already in use, the server is
+        refusing the current app version itself — the error must carry the
+        server's own explanation, not just the exception name."""
+        from loseit.client.api import LoseItError
+
+        def reject(method, params, overload):
+            raise LoseItError(
+                "LoseIt rejected getUser: IncompatibleRemoteServiceException — "
+                "This application is out of date ( The web app has moved )")
+
+        monkeypatch.setattr(api, "_call", reject)
+        monkeypatch.setattr(
+            "loseit.client.auth.discover_gwt_versions",
+            lambda client, base: (api._session.gwt_permutation, api._session.policy_hash))
+        with pytest.raises(LoseItError) as excinfo:
+            api.call("getUser", api.token())
+        assert "even with the current app version" in str(excinfo.value)
+        assert "The web app has moved" in str(excinfo.value)
+
+
 class TestSummaries:
     def test_daily_details_fixture(self):
         details = decode("getDailyDetailsIncludingPendingForDate_response_01.txt")
