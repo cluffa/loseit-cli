@@ -30,13 +30,16 @@ CREATE TABLE ActiveFoods (UniqueId BLOB PRIMARY KEY, Name TEXT, ProductName TEXT
     {", ".join(f"LastServing{c} REAL" for c in _NUT_COLS)});
 CREATE TABLE ActiveFoodServings (UniqueId BLOB, FoodUniqueId BLOB, MeasureId INTEGER,
     Quantity REAL, BaseMultiplier REAL, Deleted INTEGER);
-CREATE TABLE FoodLogEntries (Id INTEGER, UniqueId BLOB PRIMARY KEY, FoodUniqueId BLOB,
+CREATE TABLE FoodLogEntries (Id INTEGER, FoodId INTEGER NOT NULL, UniqueId BLOB PRIMARY KEY,
+    FoodUniqueId BLOB,
     Date INTEGER, MealType INTEGER, EntryOrder INTEGER, Quantity REAL, MeasureId INTEGER,
     MeasureName TEXT, MeasureNamePlural TEXT, BaseUnits REAL, Deleted INTEGER,
     Created INTEGER, Timestamp INTEGER, TimeZoneOffset REAL,
     {", ".join(f"{c} REAL" for c in _ALL_NUT)});
 CREATE TABLE EntityValues (EntityId BLOB, EntityType INTEGER, Name TEXT, Value TEXT,
     Deleted INTEGER, LastUpdated INTEGER);
+CREATE TABLE CustomFoods (UniqueId BLOB PRIMARY KEY, Name TEXT, Visible INTEGER,
+    Deleted INTEGER, EditingQuantity REAL, LastUpdated INTEGER);
 CREATE TABLE ExerciseLogEntries (UniqueId BLOB, Date INTEGER, Deleted INTEGER,
     ExerciseName TEXT, CaloriesBurned REAL, Minutes REAL);
 CREATE TABLE DailyLogEntries (Date INTEGER PRIMARY KEY, BudgetCalories REAL,
@@ -76,10 +79,10 @@ def _entry(con, n, food_hex, day, meal, order, qty, mid, mname, base, cal, extra
     values["Calories"] = cal
     values.update(nuts)
     con.execute(
-        f"INSERT INTO FoodLogEntries (Id, UniqueId, FoodUniqueId, Date, MealType, "
+        f"INSERT INTO FoodLogEntries (Id, FoodId, UniqueId, FoodUniqueId, Date, MealType, "
         f"EntryOrder, Quantity, MeasureId, MeasureName, MeasureNamePlural, BaseUnits, "
         f"Deleted, Created, Timestamp, TimeZoneOffset, {', '.join(_ALL_NUT)}) VALUES "
-        f"(-1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1765000000000, NULL, NULL, "
+        f"(-1, -1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1765000000000, NULL, NULL, "
         f"{', '.join('?' * len(_ALL_NUT))})",
         (uid, bytes.fromhex(food_hex), day, meal, order, qty, mid, mname, mname + "s",
          base, *[values[c] for c in _ALL_NUT]))
@@ -156,7 +159,8 @@ def build_fixture_db(path: Path) -> dict:
 def _entry_to_row(entry) -> dict:
     ctx, size, nut = entry.context, entry.serving.servingSize, entry.serving.nutrients
     row = {
-        "Id": ctx.id, "UniqueId": ctx.uniqueId, "FoodUniqueId": entry.food.uniqueId,
+        "Id": ctx.id, "FoodId": -1, "UniqueId": ctx.uniqueId,
+        "FoodUniqueId": entry.food.uniqueId,
         "Date": ctx.date, "MealType": ctx.type, "EntryOrder": ctx.order,
         "Quantity": size.quantity, "MeasureId": size.measure.measureId,
         "MeasureName": size.measure.name, "MeasureNamePlural": size.measure.pluralName,
@@ -189,6 +193,10 @@ class FakeGateway:
 
     def has_auth(self) -> bool:
         return True
+
+    def session(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(user_id=4242)
 
     def download_snapshot(self) -> bytes:
         return self.db_path.read_bytes()
@@ -230,6 +238,29 @@ class FakeGateway:
                             "Name, Value, Deleted, LastUpdated) VALUES (?,?,?,?,?,?)",
                             (entity.entityId, entity.entityType, entity.name, entity.value,
                              1 if entity.deleted else 0, entity.lastUpdated))
+            for cf in tx.customFoods:
+                con.execute("INSERT OR REPLACE INTO CustomFoods (UniqueId, Name, Visible, "
+                            "Deleted, EditingQuantity, LastUpdated) VALUES (?,?,?,?,?,?)",
+                            (cf.uniqueId, cf.name, 1 if cf.visible else 0,
+                             1 if cf.deleted else 0, cf.editingQuantity, cf.lastUpdated))
+            for af in tx.activeFoods:
+                ident, size, nut = (af.foodIdentifier, af.foodServing.servingSize,
+                                    af.foodServing.nutrients)
+                cols = ["UniqueId", "Name", "ProductName", "Image", "ProductType",
+                        "UsdaNum", "MeasureId", "MeasureName", "LastServingBaseUnits"] + \
+                    [f"LastServing{c}" for c in _NUT_COLS]
+                values = {c: -1.0 for c in _NUT_COLS}
+                for c, _k, proto_field, _m in NUTRIENT_COLUMNS:
+                    values[c] = getattr(nut, proto_field)
+                row = [ident.uniqueId, ident.name, ident.productName, ident.imageName,
+                       int(ident.productType), ident.usdaNumber, size.measure.measureId,
+                       size.measure.name, size.baseUnits] + [values[c] for c in _NUT_COLS]
+                con.execute(f"INSERT OR REPLACE INTO ActiveFoods ({', '.join(cols)}) "
+                            f"VALUES ({', '.join('?' * len(cols))})", row)
+            for sv in tx.activeFoodServings:
+                con.execute("INSERT OR REPLACE INTO ActiveFoodServings VALUES (?,?,?,?,?,?)",
+                            (mobile.new_entry_uid(), sv.foodUniqueId, sv.measureId,
+                             sv.quantity, sv.baseMultiplier, 1 if sv.deleted else 0))
         con.commit()
         con.close()
         self.token += 1

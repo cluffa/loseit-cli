@@ -246,6 +246,65 @@ def test_copy_entries(api, backend):
     assert out["day"]["calories_consumed"] == 660.0
 
 
+# ── custom foods ──
+
+def test_create_custom_food_then_log_it(api, backend):
+    _, gateway, ctx = backend
+    food = api.create_custom_food(
+        "Test Food Alpha",
+        {"calories": 150, "protein_g": 6, "carbs_g": 20, "fat_g": 5,
+         "saturated_fat_g": 1.5, "cholesterol_mg": 10, "sodium_mg": 200,
+         "fiber_g": 2, "sugar_g": 8})
+    assert food["name"] == "Test Food Alpha"
+    assert food["nutrients_per_serving"]["calories"] == 150.0
+    assert food["nutrients_per_serving"]["protein_g"] == 6.0
+    assert food["servings"] == [{"amount": 1.0, "unit": "Serving", "calories": 150.0}]
+    # the food is in the account's database and searchable/loggable
+    assert api.search_foods("test food alpha")[0]["food_id"] == food["food_id"]
+    result = api.log_food(food["food_id"], meal_type="lunch",
+                          target_date=ctx["today"])
+    assert result["calories"] == 150.0
+    summary = api.get_daily_summary(ctx["today"])
+    names = {f["name"] for f in summary["foods"]}
+    assert "Test Food Alpha" in names
+
+
+def test_create_custom_food_requires_calories(api):
+    with pytest.raises(ValueError, match="calories"):
+        api.create_custom_food("No Cal Food", {"protein_g": 5})
+
+
+def test_recents_stay_with_their_account(tmp_path):
+    """Two APIs on two accounts sharing one config dir: the second
+    account's refresh must not prune the first account's recents."""
+    import sqlite3
+    from types import SimpleNamespace
+
+    class GatewayFor(FakeGateway):
+        def __init__(self, db_path, user_id):
+            super().__init__(db_path)
+            self._user_id = user_id
+
+        def session(self):
+            return SimpleNamespace(user_id=self._user_id)
+
+    ctx = build_fixture_db(tmp_path / "a.sqlite")
+    api_a = LoseItAPI(client=GatewayFor(tmp_path / "a.sqlite", 4242))
+    api_a.get_daily_summary(ctx["today"])       # records A's recents
+    from loseit.client.recent import RecentFoods
+    assert RecentFoods.load("4242").ranked()
+
+    build_fixture_db(tmp_path / "b.sqlite")
+    con = sqlite3.connect(tmp_path / "b.sqlite")
+    con.execute("DELETE FROM FoodLogEntries")   # B's diary is empty
+    con.commit()
+    con.close()
+    api_b = LoseItAPI(client=GatewayFor(tmp_path / "b.sqlite", 7777))
+    assert api_b.recent_foods(refresh=True) == []
+    assert RecentFoods.load("4242").ranked()    # A's cache untouched
+    assert RecentFoods.load("7777").ranked() == []
+
+
 # ── weight / helpers ──
 
 def test_weight_history(api):

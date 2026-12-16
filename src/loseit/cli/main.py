@@ -139,7 +139,7 @@ def json_option(f):
 def _recent_data() -> dict:
     try:
         from loseit.client.recent import RecentFoods
-        return RecentFoods.load().data
+        return RecentFoods.completion_data()
     except Exception:
         return {"foods": {}}
 
@@ -450,6 +450,38 @@ def food(food_id: str, as_json: bool):
         ["Amount", "Unit", "Calories"],
         [[f"{s['amount']:g}", s["unit"], f"{s['calories']:g}"] for s in d["servings"]],
         title=d["name"] + (f" ({d['brand']})" if d["brand"] else "")))
+
+
+@main.command("food-create")
+@click.argument("name")
+@click.option("--set", "nutrients", multiple=True, metavar="NAME=VALUE", required=True,
+              help="Nutrient per serving, e.g. --set calories=150 --set protein_g=6 "
+                   "(repeatable). Names: calories, fat_g, saturated_fat_g, cholesterol_mg, "
+                   "sodium_mg, carbs_g, fiber_g, sugar_g, protein_g")
+@click.option("--brand", default="", help="Brand / product name")
+@click.option("--icon", "category", default="Default",
+              help="Icon category (e.g. Milk, Cereal, Default)")
+@click.option("--amount", type=float, default=1.0, show_default=True,
+              help="Serving amount the nutrients describe")
+@click.option("--unit", default="Serving", show_default=True,
+              help="Serving unit the nutrients describe")
+@json_option
+@cli_error_handler
+def food_create(name: str, nutrients: tuple[str, ...], brand: str, category: str,
+                amount: float, unit: str, as_json: bool):
+    """Create a custom food with one serving size and its nutrients."""
+    from loseit.client.api import LoseItAPI
+
+    parsed: dict[str, float] = {}
+    for item in nutrients:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise ValueError(f"--set expects NAME=VALUE, got {item!r}")
+        parsed[key.strip()] = float(value)
+    result = LoseItAPI().create_custom_food(name, parsed, brand=brand,
+                                            category=category, unit=unit, amount=amount)
+    emit(result, as_json, lambda d: click.echo(
+        f"Created {d['name']} ({d['food_id']})"))
 
 
 @main.command("food-backup")

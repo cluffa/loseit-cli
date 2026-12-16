@@ -163,6 +163,25 @@ class LoseItAPI:
         self._factory = EntryFactory()
         self._overlay: dict[str, bool] | None = None
 
+    def _account_key(self) -> str:
+        """The recents index is keyed per account (by user id) so one
+        account's refresh can never prune another's cached recents.
+        Derived from the session without forcing a login."""
+        client = self._client
+        sess = getattr(client, "_session", None)
+        if sess is not None and getattr(sess, "user_id", 0):
+            return str(sess.user_id)
+        cached = mobile.MobileSession.load()
+        if cached is not None and cached.user_id:
+            return str(cached.user_id)
+        fn = getattr(client, "session", None)
+        if callable(fn):
+            try:
+                return str(fn().user_id)
+            except Exception:
+                pass
+        return "default"
+
     # snapshot access
     def _diary(self, refresh: bool = False) -> Diary:
         if refresh:
@@ -245,7 +264,7 @@ class LoseItAPI:
             weight = float(goals["currentWeight"])
         goal_weight = float(goals["goalWeight"]) if goals.get("goalWeight") else None
 
-        recent = RecentFoods.load()
+        recent = RecentFoods.load(self._account_key())
         recent.record_day(target.isoformat(), foods_out)
         recent.save()
 
@@ -303,7 +322,7 @@ class LoseItAPI:
         return self._recent(refresh).ranked(query, limit)
 
     def _recent(self, refresh: bool = False) -> RecentFoods:
-        recent = RecentFoods.load()
+        recent = RecentFoods.load(self._account_key())
         if refresh or recent.stale:
             diary = self._diary(refresh=True)
             end = date.today()
@@ -339,7 +358,7 @@ class LoseItAPI:
                     result["serving"] = f"{option['quantity']:g} {option['name']}"
                     result["calories"] = round(
                         food["per_base"]["calories"] * option["base_units"], 1)
-        recent = RecentFoods.load()
+        recent = RecentFoods.load(self._account_key())
         recent.remember(results)
         recent.save()
         return results
@@ -384,7 +403,7 @@ class LoseItAPI:
         text = text.lower()
         if len(text) == 32:
             return text
-        matches = RecentFoods.load().find_by_prefix(text)
+        matches = RecentFoods.load(self._account_key()).find_by_prefix(text)
         if not matches:
             diary = self._diary()
             matches = [f["food_id"] for f in diary.foods_by_prefix(text)]
@@ -716,23 +735,63 @@ class LoseItAPI:
     # ── writing ──
     def _send(self, build, verify) -> Diary:
         """Send one bundle (built by `build(tx, factory)`), require the
-        ack, then refresh the snapshot and require `verify(diary)`."""
+        ack, apply the acked transaction to the local snapshot (the app
+        updates its own database the same way), then refresh through the
+        sync pull and require `verify(diary)`."""
         holder: dict = {}
 
         def _build(bundle):
             tx = self._client.new_transaction(bundle)
             holder["txid"] = tx.transactionId
+            holder["tx"] = tx
             build(tx)
 
         acked, _ = self._client.send_bundle(_build)
         if holder.get("txid") not in acked:
             raise LoseItError("The gateway did not acknowledge the write; "
                               "nothing was verified as saved.")
+        self._store.apply_local([holder["tx"]])
         diary = self._diary(refresh=True)
         if not verify(diary):
             raise LoseItError("The write was acknowledged but did not appear "
                               "in a fresh snapshot; treating it as not saved.")
         return diary
+
+    def create_custom_food(self, name: str, nutrients: dict, brand: str = "",
+                           category: str = "Default", unit: str = "Serving",
+                           amount: float = 1.0) -> dict:
+        """Create a custom food: one transaction carrying the NamedEntry,
+        the ActiveFood (identifier + serving/nutrients) and the serving
+        row, all under a fresh shared uniqueId — the shape verified live
+        on the test account (2026-12-16). `nutrients` uses the summary
+        keys (calories, fat_g, protein_g, ...) for one serving of
+        `amount` `unit`. Returns the new food as get_food() reports it."""
+        totals = {key: nutrients.get(key) for _, key, _, _ in mobile.NUTRIENT_COLUMNS}
+        if totals.get("calories") is None:
+            raise ValueError("A custom food needs at least calories")
+        totals = {k: (float(v) if v is not None else None) for k, v in totals.items()}
+        totals["ext"] = {}
+        diary = self._diary()
+        measure_id = find_measure(unit, diary)
+        measure_name, measure_plural = diary.measure_name(measure_id)
+        food_uid = mobile.new_entry_uid()
+        now = mobile.now_ms()
+        day = mobile.day_number(date.today())
+
+        def build(tx):
+            self._factory.fill_custom_food(
+                tx.customFoods.add(), tx.activeFoods.add(), tx.activeFoodServings.add(),
+                name=name, brand=brand, category=category, food_uid=food_uid,
+                quantity=float(amount), measure_id=measure_id,
+                measure_name=measure_name, measure_plural=measure_plural,
+                base_units=float(amount), totals=totals, now_ms=now, day=day)
+
+        def verify(d: Diary) -> bool:
+            custom = d.custom_food_row(food_uid)
+            return bool(custom) and not custom["Deleted"] and d.food(food_uid) is not None
+
+        self._send(build, verify)
+        return self.get_food(food_uid.hex())
 
     def _plan(self, food_id: str, amount: float | None, unit: str | None,
               servings: float | None, meal: str) -> dict:
@@ -810,7 +869,7 @@ class LoseItAPI:
             choice = self.resolve_item(item)
             item_meal = item.meal or meal or default
             if item_meal is None:
-                usual = next((r for r in RecentFoods.load().ranked(None, 1000)
+                usual = next((r for r in RecentFoods.load(self._account_key()).ranked(None, 1000)
                               if r["food_id"] == choice["food_id"]), None)
                 item_meal = usual["last_meal"] if usual else "snacks"
             plan = self._plan(choice["food_id"], *_size_args(choice["amount"], choice["unit"]),

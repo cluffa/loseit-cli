@@ -352,6 +352,22 @@ class MobileClient:
         tx.version = TX_VERSION
         return tx
 
+    def pull_changes(self, token: int | None) -> tuple[list, int | None]:
+        """The app's steady-state sync pull: an empty bundle carrying the
+        stored syncToken returns the server transactions made since that
+        token (``transactionsToSync``) plus the next token. This is the
+        live read path — the local snapshot is only a cache of what sync
+        delivered (bootstrap is the full database download)."""
+        session = self.session()
+        req = proto_classes()["request"]()
+        req.databaseUserId = session.user_id
+        if token:
+            req.syncToken = token
+        resp = self._gateway_post(BUNDLE_PATH, req.SerializeToString())
+        message = self._parse_response(resp.content)
+        new_token = message.syncToken if message.HasField("syncToken") else None
+        return list(message.transactionsToSync), new_token
+
     def send_bundle(self, build) -> tuple[list[int], int | None]:
         """Bootstrap a fresh token, POST one bundle built by `build(bundle)`,
         and return (acked transaction ids, new syncToken). Raises
@@ -388,11 +404,215 @@ class MobileClient:
 
 
 # ──────────────────────────────────────────────
+# Applying sync transactions to the local snapshot
+# ──────────────────────────────────────────────
+
+class SyncResetNeeded(Exception):
+    """A pulled transaction asks for a full reset (clearTables); the
+    store falls back to a fresh database download."""
+
+
+def _proto_nutrient_values(nutrients) -> dict:
+    """{db column: value} from a FoodNutrients proto: core fields plus
+    the extended values map (unknowns stay at the -1.0 sentinel)."""
+    out = {}
+    for col, _key, proto_field, _map in NUTRIENT_COLUMNS:
+        out[col] = float(getattr(nutrients, proto_field))
+    values = nutrients.values
+    items = values.items() if hasattr(values, "items") else (
+        (e.key, e.value) for e in values)
+    by_map = {map_key: col for col, map_key in EXT_NUTRIENT_COLUMNS}
+    for map_key, value in items:
+        if map_key in by_map:
+            out[by_map[map_key]] = float(value)
+    for col, _map_key in EXT_NUTRIENT_COLUMNS:
+        out.setdefault(col, -1.0)
+    return out
+
+
+def _entry_row_from_proto(entry) -> dict:
+    ctx, size, nut = entry.context, entry.serving.servingSize, entry.serving.nutrients
+    row = {
+        "Id": ctx.id, "FoodId": -1, "UniqueId": ctx.uniqueId,
+        "FoodUniqueId": entry.food.uniqueId,
+        "Date": ctx.date, "MealType": ctx.type, "EntryOrder": ctx.order,
+        "Quantity": size.quantity, "MeasureId": size.measure.measureId,
+        "MeasureName": size.measure.name, "MeasureNamePlural": size.measure.pluralName,
+        "BaseUnits": size.baseUnits, "Deleted": 1 if ctx.deleted else 0,
+        "Created": ctx.created if ctx.HasField("created") else None,
+        "Timestamp": ctx.timestamp if ctx.HasField("timestamp") else None,
+        "TimeZoneOffset": (ctx.timeZoneOffset if ctx.HasField("timeZoneOffset")
+                           else None),
+        "LocallyMigratedRecord": 1 if ctx.locallyMigratedRecord else 0,
+        "LastUpdated": ctx.lastUpdated,
+    }
+    row.update(_proto_nutrient_values(nut))
+    return row
+
+
+def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
+    return {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+
+
+def _put_row(con: sqlite3.Connection, table: str, row: dict,
+             delete_keys: tuple[str, ...] | None = None) -> None:
+    """Insert `row` into `table`, restricted to the columns the table
+    actually has (the server snapshot and test fixtures differ slightly).
+    With `delete_keys`, any existing row with the same key is removed
+    first (tables without a usable primary key); otherwise the insert
+    relies on the table's UniqueId primary key (INSERT OR REPLACE)."""
+    cols = [c for c in row if c in _table_columns(con, table)]
+    if not cols:
+        return
+    if delete_keys:
+        where = " AND ".join(f"{k}=?" for k in delete_keys)
+        con.execute(f"DELETE FROM {table} WHERE {where}",
+                    [row[k] for k in delete_keys])
+        verb = "INSERT"
+    else:
+        verb = "INSERT OR REPLACE"
+    con.execute(f"{verb} INTO {table} ({', '.join(cols)}) "
+                f"VALUES ({', '.join('?' * len(cols))})", [row[c] for c in cols])
+
+
+def apply_transactions(con: sqlite3.Connection, transactions) -> dict:
+    """Apply pulled sync transactions to the local snapshot database —
+    the same upserts the app performs when it syncs. Returns counts per
+    table. `deleteByIds` is NEVER applied: it addresses rows by the
+    legacy int id (all -1 in the UUID era), so honouring it locally
+    could wipe a table on a malformed payload; deletes arrive as
+    full-object tombstones in their own table lists and are applied
+    there. Raises SyncResetNeeded on clearTables."""
+    counts: dict[str, int] = {}
+    for tx in transactions:
+        if tx.clearTables:
+            raise SyncResetNeeded("sync requested clearTables")
+        for entry in tx.foodLogEntries:
+            _put_row(con, "FoodLogEntries", _entry_row_from_proto(entry))
+            counts["FoodLogEntries"] = counts.get("FoodLogEntries", 0) + 1
+        for ev in tx.entityValues:
+            _put_row(con, "EntityValues", {
+                "EntityId": ev.entityId, "EntityType": ev.entityType,
+                "Name": ev.name, "Value": ev.value,
+                "Deleted": 1 if ev.deleted else 0, "LastUpdated": ev.lastUpdated},
+                delete_keys=("EntityId", "EntityType", "Name"))
+            counts["EntityValues"] = counts.get("EntityValues", 0) + 1
+        for af in tx.activeFoods:
+            ident, serving = af.foodIdentifier, af.foodServing
+            size, nut = serving.servingSize, serving.nutrients
+            row = {
+                "Id": af.id, "UniqueId": ident.uniqueId, "Name": ident.name,
+                "UsdaNum": ident.usdaNumber, "ProductType": int(ident.productType),
+                "ProductName": ident.productName, "Image": ident.imageName,
+                "LastUsed": af.lastUsed, "TotalUsages": af.totalUsages,
+                "MeasureId": size.measure.measureId, "MeasureName": size.measure.name,
+                "MeasureNamePlural": size.measure.pluralName,
+                "LastServingQuantity": size.quantity,
+                "LastServingBaseUnits": size.baseUnits,
+                "Visible": 1 if af.visible else 0,
+                "VisibleInMyFoods": 1 if af.visibleInMyFoods else 0,
+                "LocallyMigratedRecord": 1 if af.locallyMigratedRecord else 0,
+                "LastUpdated": af.lastUpdated,
+            }
+            for col, value in _proto_nutrient_values(nut).items():
+                row[f"LastServing{col}"] = value
+            _put_row(con, "ActiveFoods", row)
+            counts["ActiveFoods"] = counts.get("ActiveFoods", 0) + 1
+        for sv in tx.activeFoodServings:
+            _put_row(con, "ActiveFoodServings", {
+                "FoodUniqueId": sv.foodUniqueId, "MeasureId": sv.measureId,
+                "Quantity": sv.quantity, "BaseMultiplier": sv.baseMultiplier,
+                "Created": sv.created, "LastUpdated": sv.lastUpdated,
+                "Deleted": 1 if sv.deleted else 0},
+                delete_keys=("FoodUniqueId", "MeasureId"))
+            counts["ActiveFoodServings"] = counts.get("ActiveFoodServings", 0) + 1
+        for cf in tx.customFoods:
+            _put_row(con, "CustomFoods", {
+                "Id": cf.id, "Name": cf.name, "Visible": 1 if cf.visible else 0,
+                "UniqueId": cf.uniqueId, "Deleted": 1 if cf.deleted else 0,
+                "EditingQuantity": int(cf.editingQuantity),
+                "LocallyMigratedRecord": 1 if cf.locallyMigratedRecord else 0,
+                "LastUpdated": cf.lastUpdated})
+            counts["CustomFoods"] = counts.get("CustomFoods", 0) + 1
+        for w in tx.recordedWeights:
+            _put_row(con, "RecordedWeights", {
+                "Date": w.date, "Weight": w.weight, "LastUpdated": w.lastUpdated,
+                "Deleted": 1 if w.deleted else 0}, delete_keys=("Date",))
+            counts["RecordedWeights"] = counts.get("RecordedWeights", 0) + 1
+        for d in tx.dailyLogEntries:
+            goals = d.goalsState
+            metrics = goals.burnMetrics
+            _put_row(con, "DailyLogEntries", {
+                "Date": d.date, "CurrentWeight": metrics.weight,
+                "CurrentEER": metrics.eer, "CurrentActivityLevel": int(metrics.activityLevel),
+                "BudgetCalories": goals.budgetCalories,
+                "FoodCalories": d.foodCalories, "ExerciseCalories": d.exerciseCalories,
+                "LastUpdated": d.lastUpdated}, delete_keys=("Date",))
+            counts["DailyLogEntries"] = counts.get("DailyLogEntries", 0) + 1
+        for ex in tx.exerciseLogEntries:
+            metrics = ex.burnMetrics
+            deleted = 1 if ex.deleted else (4 if ex.forDisplayOnly else 0)
+            _put_row(con, "ExerciseLogEntries", {
+                "Id": ex.id, "Date": ex.date, "ExerciseName": ex.exercise.name,
+                "ExerciseId": ex.exercise.exerciseId,
+                "ExerciseCategoryId": ex.exerciseCategory.categoryId,
+                "CurrentWeight": metrics.weight, "CurrentEER": metrics.eer,
+                "CurrentActivityLevel": int(metrics.activityLevel),
+                "Minutes": ex.minutes, "CaloriesBurned": ex.caloriesBurned,
+                "UniqueId": ex.uniqueId, "ExerciseUniqueId": ex.exercise.uniqueId,
+                "Deleted": deleted,
+                "LocallyMigratedRecord": 1 if ex.locallyMigratedRecord else 0,
+                "LastUpdated": ex.lastUpdated})
+            counts["ExerciseLogEntries"] = counts.get("ExerciseLogEntries", 0) + 1
+        for r in tx.recipes:
+            _put_row(con, "Recipes", {
+                "Id": r.id, "Name": r.name, "Visible": 1 if r.visible else 0,
+                "UniqueId": r.uniqueId, "Deleted": 1 if r.deleted else 0,
+                "ImageName": r.imageName, "Brand": r.brand,
+                "EditingQuantity": r.editingQuantity,
+                "RecipeMeasureId": r.recipeMeasureId,
+                "PortionQuantity": r.portionQuantity,
+                "PortionMeasureId": r.portionMeasureId, "Notes": r.notes,
+                "Created": r.created if r.HasField("created") else None,
+                "LocallyMigratedRecord": 1 if r.locallyMigratedRecord else 0,
+                "LastUpdated": r.lastUpdated})
+            counts["Recipes"] = counts.get("Recipes", 0) + 1
+        for ing in tx.recipeIngredients:
+            size, nut = ing.foodServing.servingSize, ing.foodServing.nutrients
+            row = {
+                "Id": ing.id, "RecipeId": ing.recipeId,
+                "FoodId": ing.foodIdentifier.foodId,
+                "UniqueId": ing.uniqueId, "RecipeUniqueId": ing.recipeUniqueId,
+                "FoodUniqueId": ing.foodUniqueId,
+                "BaseUnits": size.baseUnits, "Quantity": size.quantity,
+                "MeasureId": size.measure.measureId, "MeasureName": size.measure.name,
+                "MeasureNamePlural": size.measure.pluralName,
+                "Deleted": 1 if ing.deleted else 0,
+                "LocallyMigratedRecord": 1 if ing.locallyMigratedRecord else 0,
+                "LastUpdated": ing.lastUpdated,
+            }
+            row.update(_proto_nutrient_values(nut))
+            _put_row(con, "RecipeIngredients", row)
+            counts["RecipeIngredients"] = counts.get("RecipeIngredients", 0) + 1
+        if len(tx.deleteByIds):
+            counts["deleteByIds_skipped"] = (counts.get("deleteByIds_skipped", 0)
+                                             + len(tx.deleteByIds))
+    return counts
+
+
+# ──────────────────────────────────────────────
 # Snapshot store
 # ──────────────────────────────────────────────
 
 class SnapshotStore:
-    """The downloaded user database, cached under the session dir."""
+    """The local read model: a SQLite copy of the user's database, kept
+    current the way the app keeps its own — an initial full download
+    (``user/database?newschema``) at bootstrap, then steady-state sync
+    pulls (bundle POSTs carrying the stored syncToken, applying the
+    returned transactions locally). The meta file binds the snapshot to
+    its account (user id) and stores the sync token; a snapshot whose
+    account doesn't match the active session is never read — it is
+    replaced by a fresh download for the right account."""
 
     DB_NAME = "snapshot.sqlite"
     META_NAME = "snapshot-meta.json"
@@ -408,10 +628,28 @@ class SnapshotStore:
     def _meta_path(self) -> Path:
         return _session_dir() / self.META_NAME
 
+    def _read_meta(self) -> dict:
+        try:
+            data = json.loads(self._meta_path.read_text())
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_meta(self, **updates) -> None:
+        meta = self._read_meta()
+        meta.update(updates)
+        self._meta_path.write_text(json.dumps(meta))
+
     def _fetched_at(self) -> datetime | None:
         try:
-            return datetime.fromisoformat(json.loads(self._meta_path.read_text())["fetched_at"])
-        except (OSError, ValueError, KeyError, TypeError):
+            return datetime.fromisoformat(self._read_meta()["fetched_at"])
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def _session_user_id(self) -> int | None:
+        try:
+            return self._client.session().user_id
+        except Exception:
             return None
 
     def ensure(self, max_age: timedelta = SNAPSHOT_TTL) -> Path:
@@ -421,7 +659,43 @@ class SnapshotStore:
             return self.path
         return self.refresh()
 
+    def apply_local(self, transactions) -> None:
+        """Apply transactions this client itself just sent (and the
+        gateway acked) to the local snapshot — the app updates its own
+        database the same way, rather than waiting to pull its own
+        writes back. Idempotent (upserts), and a no-op before the first
+        download exists."""
+        if not self.path.exists():
+            return
+        con = sqlite3.connect(self.path)
+        try:
+            apply_transactions(con, transactions)
+            con.commit()
+        finally:
+            con.close()
+
     def refresh(self) -> Path:
+        user_id = self._session_user_id()
+        meta = self._read_meta()
+        if (self.path.exists() and user_id is not None
+                and meta.get("user_id") == user_id and meta.get("sync_token")):
+            try:
+                transactions, new_token = self._client.pull_changes(meta["sync_token"])
+                con = sqlite3.connect(self.path)
+                try:
+                    apply_transactions(con, transactions)
+                    con.commit()
+                finally:
+                    con.close()
+                self._write_meta(
+                    fetched_at=datetime.now(timezone.utc).isoformat(),
+                    sync_token=new_token or meta["sync_token"], user_id=user_id)
+                return self.path
+            except Exception:
+                pass   # any sync failure falls back to a full download
+        return self._download(user_id)
+
+    def _download(self, user_id: int | None) -> Path:
         data = self._client.download_snapshot()
         directory = _session_dir()
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -431,8 +705,14 @@ class SnapshotStore:
             fh.write(data)
         os.replace(tmp, self.path)
         os.chmod(self.path, 0o600)
-        self._meta_path.write_text(json.dumps(
-            {"fetched_at": datetime.now(timezone.utc).isoformat()}))
+        token = None
+        try:
+            token = self._client.bootstrap_token()
+        except Exception:
+            token = None
+        self._meta_path.write_text(json.dumps({
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "user_id": user_id, "sync_token": token}))
         return self.path
 
     def connect(self) -> sqlite3.Connection:
@@ -486,6 +766,10 @@ class Diary:
     # foods
     def food_row(self, uid: bytes) -> dict | None:
         row = self._con.execute("SELECT * FROM ActiveFoods WHERE UniqueId=?", (uid,)).fetchone()
+        return dict(row) if row else None
+
+    def custom_food_row(self, uid: bytes) -> dict | None:
+        row = self._con.execute("SELECT * FROM CustomFoods WHERE UniqueId=?", (uid,)).fetchone()
         return dict(row) if row else None
 
     def food(self, uid: bytes) -> dict | None:
@@ -723,12 +1007,73 @@ class EntryFactory:
         tx = req.transactions.add()
         self._entry_cls = type(tx.foodLogEntries.add())
         self._entity_cls = type(tx.entityValues.add())
+        self._named_cls = type(tx.customFoods.add())
+        self._active_food_cls = type(tx.activeFoods.add())
+        self._serving_row_cls = type(tx.activeFoodServings.add())
 
     def new_entry(self):
         return self._entry_cls()
 
     def new_entity_value(self):
         return self._entity_cls()
+
+    def new_named_entry(self):
+        return self._named_cls()
+
+    def new_active_food(self):
+        return self._active_food_cls()
+
+    def new_serving_row(self):
+        return self._serving_row_cls()
+
+    def fill_custom_food(self, named, active, serving_row, *, name: str,
+                         brand: str, category: str, food_uid: bytes,
+                         quantity: float, measure_id: int, measure_name: str,
+                         measure_plural: str, base_units: float, totals: dict,
+                         now_ms: int, day: int) -> None:
+        """Fill the three messages that create a custom food, as one
+        transaction carries them (verified live on the test account,
+        2026-12-16): a NamedEntry in customFoods, an ActiveFood carrying
+        the identifier + the food's serving/nutrients, and the serving
+        row in activeFoodServings — all under one shared uniqueId (in
+        the database every CustomFoods row joins an ActiveFoods row on
+        the same UniqueId)."""
+        named.id = -1
+        named.name = name
+        named.visible = True
+        named.uniqueId = food_uid
+        named.deleted = False
+        named.locallyMigratedRecord = False
+        named.lastUpdated = now_ms
+        named.editingQuantity = quantity
+
+        food = {"name": name, "brand": brand, "category": category,
+                "product_type": 0, "usda": None, "uid": food_uid}
+        active.id = -1
+        _fill_food(active.foodIdentifier, food)
+        size = active.foodServing.servingSize
+        size.displayName = display_name(quantity, measure_name, measure_plural)
+        size.baseUnits = base_units
+        size.quantity = quantity
+        size.measure.measureId = measure_id
+        size.measure.name = measure_name
+        size.measure.pluralName = measure_plural or measure_name
+        size.isDefault = True
+        _fill_nutrients(active.foodServing.nutrients, totals, base_units)
+        active.visible = True
+        active.lastUsed = day
+        active.totalUsages = 0
+        active.visibleInMyFoods = True
+        active.locallyMigratedRecord = False
+        active.lastUpdated = now_ms
+
+        serving_row.foodUniqueId = food_uid
+        serving_row.measureId = measure_id
+        serving_row.quantity = quantity
+        serving_row.baseMultiplier = base_units
+        serving_row.created = now_ms
+        serving_row.lastUpdated = now_ms
+        serving_row.deleted = False
 
     def fill_from_spec(self, entry, food: dict, *, day: int, meal_type: int,
                        order: int, quantity: float, measure_id: int,

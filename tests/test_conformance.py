@@ -261,6 +261,78 @@ def test_tombstone_is_a_full_object():
     assert len(tx.deleteByIds) == 0
 
 
+def test_pull_changes_shape():
+    """The steady-state sync pull: an empty bundle carrying the stored
+    token (and nothing else) — the app's read path after bootstrap."""
+    captured: list = []
+    client = _bundle_client(captured, bootstrap_token=42)
+    transactions, new_token = client.pull_changes(424242)
+    (req,) = captured
+    assert len(req.transactions) == 0
+    assert req.databaseUserId == 4242
+    assert req.syncToken == 424242
+    assert transactions == []
+    assert new_token == 42
+
+
+def test_custom_food_transaction_shape():
+    """Custom-food creation (verified live on the test account): one
+    transaction with a NamedEntry, an ActiveFood and a serving row,
+    all sharing one uniqueId; the usual discipline applies (productName
+    always set, imagePath mirrors imageName, no foodCurationLevel)."""
+    factory = EntryFactory()
+    named, active, serving = (factory.new_named_entry(), factory.new_active_food(),
+                              factory.new_serving_row())
+    totals = {key: None for _, key, _, _ in mobile.NUTRIENT_COLUMNS}
+    totals.update({"calories": 150.0, "protein_g": 6.0, "carbs_g": 20.0, "ext": {}})
+    uid = b"\x09" * 16
+    factory.fill_custom_food(
+        named, active, serving, name="Test Food Alpha", brand="", category="Default",
+        food_uid=uid, quantity=1.0, measure_id=31, measure_name="Serving",
+        measure_plural="Servings", base_units=1.0, totals=totals, now_ms=NOW_MS,
+        day=mobile.day_number(date(2026, 12, 16)))
+    assert named.id == -1 and named.name == "Test Food Alpha"
+    assert named.visible is True and named.deleted is False
+    assert named.uniqueId == uid and named.locallyMigratedRecord is False
+    assert named.lastUpdated == NOW_MS and named.editingQuantity == 1.0
+    ident = active.foodIdentifier
+    assert ident.foodId == -1 and ident.name == "Test Food Alpha"
+    assert ident.productName == ""                       # always set
+    assert ident.imageName == "Default" and ident.imagePath == "Default"
+    assert ident.uniqueId == uid
+    curation = ident.DESCRIPTOR.fields_by_name.get("foodCurationLevel")
+    if curation is not None and curation.has_presence:
+        assert not ident.HasField("foodCurationLevel")   # never set
+    size = active.foodServing.servingSize
+    assert size.displayName == "1 Serving"
+    assert size.quantity == 1.0 and size.baseUnits == 1.0
+    assert size.measure.measureId == 31 and size.isDefault is True
+    nut = active.foodServing.nutrients
+    assert nut.calories == pytest.approx(150.0)
+    assert nut.protein == pytest.approx(6.0)
+    assert nut.fat == -1.0
+    values = dict(nut.values.items()) if hasattr(nut.values, "items") else {
+        e.key: e.value for e in nut.values}
+    assert values["energy"] == pytest.approx(150.0)
+    assert active.visible is True and active.visibleInMyFoods is True
+    assert active.locallyMigratedRecord is False and active.lastUpdated == NOW_MS
+    assert serving.foodUniqueId == uid and serving.measureId == 31
+    assert serving.quantity == 1.0 and serving.baseMultiplier == 1.0
+    assert serving.created == NOW_MS and serving.deleted is False
+    # round-trip
+    req = proto_classes()["request"]()
+    tx = req.transactions.add()
+    tx.transactionId = 1
+    tx.version = 2
+    tx.customFoods.append(named)
+    tx.activeFoods.append(active)
+    tx.activeFoodServings.append(serving)
+    again = proto_classes()["request"]()
+    again.ParseFromString(req.SerializeToString())
+    assert again.transactions[0].customFoods[0].name == "Test Food Alpha"
+    assert again.transactions[0].activeFoods[0].foodIdentifier.uniqueId == uid
+
+
 def test_slot_entity_shape():
     factory = EntryFactory()
     entity = factory.new_entity_value()

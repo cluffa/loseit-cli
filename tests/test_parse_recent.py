@@ -1,4 +1,5 @@
 """Quick-log item parsing and the recent-foods ranking."""
+import json
 from datetime import date
 
 import pytest
@@ -128,6 +129,39 @@ class TestRecent:
         r.remember([{"food_id": "abcdef0123", "name": "Tuna Salad", "brand": "Generic"}])
         r.save()
         assert RecentFoods.load().find_by_prefix("abcdef") == ["abcdef0123"]
+
+
+class TestPerAccountRecents:
+    """Regression (2026-12-16): the index is keyed per account — a
+    refresh against one account must never prune another's recents."""
+
+    def test_other_account_refresh_preserves_recents(self):
+        alex = RecentFoods.load("4242")
+        alex.record_day("2026-12-15", [_food("milk", "CarbMaster Vanilla Milk", "Milk")])
+        alex.mark_refreshed()
+        alex.save()
+
+        test = RecentFoods.load("777000111")     # a different, empty account
+        assert test.ranked() == []
+        for offset in range(30):                # its stale-refresh records empty days
+            test.record_day(f"2026-11-{offset + 1:02d}", [])
+        test.mark_refreshed()
+        test.save()
+
+        reloaded = RecentFoods.load("4242")
+        assert [r["food_id"] for r in reloaded.ranked()] == ["milk"]
+        assert RecentFoods.load("777000111").ranked() == []
+
+    def test_legacy_flat_file_is_not_adopted_by_real_accounts(self):
+        from loseit.client.recent import _path
+        legacy = {"refreshed_at": None,
+                  "foods": {"old": {"name": "Old Food", "brand": "", "category": "",
+                                    "entries": {}}}}
+        _path().write_text(json.dumps(legacy))
+        assert RecentFoods.load("4242").data["foods"] == {}
+        assert RecentFoods.load().data["foods"] == {"old": legacy["foods"]["old"]}
+        # completion still sees every account's names
+        assert "old" in RecentFoods.completion_data()["foods"]
 
 
 def test_rank_search_results_prefers_closest_name():
