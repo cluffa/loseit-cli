@@ -466,7 +466,7 @@ class LoseItAPI:
         except LoseItError as e:
             if "IncompatibleRemoteServiceException" not in str(e):
                 raise
-            self._refresh_gwt_version()
+            self._refresh_gwt_version(e)
         return self._call(method, params, overload)
 
     def _refresh_login(self) -> bool:
@@ -485,14 +485,25 @@ class LoseItAPI:
             self._session.cookies.update(changed)
             SessionStore.save(self._session)
 
-    def _refresh_gwt_version(self):
-        """Re-discover the deployed GWT permutation after a LoseIt redeploy."""
+    def _refresh_gwt_version(self, original: LoseItError | None = None):
+        """Re-discover the deployed GWT permutation after a LoseIt redeploy.
+
+        If the deployed version is the one already stored, the rejection is
+        not a stale-version problem and re-discovery cannot heal it — the
+        server is refusing the current app version itself (e.g. the legacy
+        service was retired). Surface the server's own explanation instead
+        of swallowing it: it is the only clue about what actually changed.
+        """
         from .auth import discover_gwt_versions
         permutation, policy_hash = discover_gwt_versions(self._client, self.GWT_BASE_URL)
         if (permutation, policy_hash) == (self._session.gwt_permutation,
                                           self._session.policy_hash):
+            detail = str(original).split(" — ", 1)[-1] if original else ""
             raise LoseItError("LoseIt rejected the call: IncompatibleRemoteServiceException "
-                              "even with the current app version")
+                              "even with the current app version (the stored GWT "
+                              "permutation and policy hash already match the deployed "
+                              "web app, so re-discovery cannot fix this)"
+                              + (f". Server message: {detail}" if detail else ""))
         self._session.gwt_permutation = permutation
         self._session.policy_hash = policy_hash
         self._client.headers["X-GWT-Permutation"] = permutation
