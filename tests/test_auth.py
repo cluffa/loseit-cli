@@ -76,15 +76,23 @@ class TestLoginFromBrowser:
             AuthManager().login_from_browser("chrome")
 
 
-def test_api_sends_cookies_and_gwt_headers(isolated_session):
-    from loseit.client.api import LoseItAPI
-    from loseit.client.session import Session, SessionStore
+def test_api_sends_cookies_and_app_headers(isolated_session):
+    """A gateway post carries the cached session cookies and the app
+    header set (the mobile backend replaced the GWT transport)."""
+    from loseit.client.mobile import MobileClient, MobileSession
 
-    SessionStore.save(Session(user_id=1, username="u", cookies={"sid": "abc"}))
-    api = LoseItAPI()
-    assert api._client.cookies.get("sid") == "abc"
-    assert api._client.headers["X-GWT-Permutation"]
-    assert "Authorization" not in api._client.headers
+    MobileSession(1, "u", {"liauth": make_jwt(NOW + timedelta(days=7))}).save()
+    seen = {}
+
+    def handler(request):
+        seen.update(request.headers)
+        return httpx.Response(200, content=b"SQLite format 3\x00" + b"x" * 100)
+
+    client = MobileClient(http=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert client.download_snapshot().startswith(b"SQLite format 3")
+    assert "liauth=" in seen["cookie"]
+    assert seen["x-loseit-version"] == "20.6.304"
+    assert "authorization" not in seen
 
 
 class TestLoginWithWindow:
@@ -104,17 +112,23 @@ class TestLoginWithWindow:
         with pytest.raises(RuntimeError, match="Browser login failed"):
             AuthManager().login_with_window()
 
-    def test_cli_login_defaults_to_window(self, isolated_session, monkeypatch):
+    def test_cli_login_uses_cached_mobile_session(self, isolated_session, monkeypatch):
         from click.testing import CliRunner
         from loseit.cli.main import main
+        from loseit.client.mobile import MobileSession
 
-        called = {}
-        monkeypatch.setattr(AuthManager, "login_with_window", lambda self: called.setdefault("window", True))
-        monkeypatch.setattr(AuthManager, "login_from_browser", lambda self, b: called.setdefault("browser", b))
+        MobileSession(9, "carol", {"liauth": make_jwt(NOW + timedelta(days=7))}).save()
+        result = CliRunner().invoke(main, ["login"])
+        assert result.exit_code == 0
+        assert "carol" in result.output
 
-        assert CliRunner().invoke(main, ["login"]).exit_code == 0
-        assert CliRunner().invoke(main, ["login", "--browser", "brave"]).exit_code == 0
-        assert called == {"window": True, "browser": "brave"}
+    def test_cli_login_browser_flag_is_retired(self, isolated_session, monkeypatch):
+        from click.testing import CliRunner
+        from loseit.cli.main import EXIT_AUTH, main
+
+        result = CliRunner().invoke(main, ["login", "--browser", "brave"])
+        assert result.exit_code == EXIT_AUTH
+        assert "--password" in result.output
 
 
 def test_discover_gwt_versions():
@@ -255,14 +269,22 @@ class TestCookieAndPasswordLogin:
     def test_cli_password_login_reads_env(self, isolated_session, monkeypatch):
         from click.testing import CliRunner
         from loseit.cli.main import main
+        from loseit.client.mobile import MobileClient, MobileSession
 
         got = {}
-        monkeypatch.setattr(AuthManager, "login_with_password",
-                            lambda self, e, p: got.update(email=e, password=p))
+
+        def fake_login(self, email=None, password=None):
+            got.update(email=email, password=password)
+            return MobileSession(3, "envuser",
+                                 {"liauth": make_jwt(NOW + timedelta(days=7))})
+
+        monkeypatch.setattr(MobileClient, "login", fake_login)
         monkeypatch.setenv("LOSEIT_EMAIL", "a@example.com")
         monkeypatch.setenv("LOSEIT_PASSWORD", "pw")
-        assert CliRunner().invoke(main, ["login", "--password"]).exit_code == 0
+        result = CliRunner().invoke(main, ["login", "--password"])
+        assert result.exit_code == 0
         assert got == {"email": "a@example.com", "password": "pw"}
+        assert "envuser" in result.output
 
     def test_cli_password_login_without_env_is_usage_error(self, isolated_session, monkeypatch):
         from click.testing import CliRunner
@@ -280,36 +302,48 @@ class TestCookieAndPasswordLogin:
 
 
 class TestExpiryAndRefresh:
-    def test_expired_session_without_refresh_token_is_auth_error(self, isolated_session):
+    def test_expired_session_without_credentials_is_auth_error(self, isolated_session,
+                                                               monkeypatch):
         from click.testing import CliRunner
         from loseit.cli.main import EXIT_AUTH, main
         from loseit.client.api import LoseItAPI, LoseItAuthError
-        from loseit.client.session import Session, SessionStore
+        from loseit.client.mobile import MobileSession
 
-        SessionStore.save(Session(user_id=1, username="u",
-                                  cookies={"liauth": make_jwt(NOW - timedelta(days=1))}))
-        with pytest.raises(LoseItAuthError, match="expired"):
+        monkeypatch.delenv("LOSEIT_EMAIL", raising=False)
+        monkeypatch.delenv("LOSEIT_PASSWORD", raising=False)
+        MobileSession(1, "u", {"liauth": make_jwt(NOW - timedelta(days=1))}).save()
+        with pytest.raises(LoseItAuthError, match="loseit login"):
             LoseItAPI()
         result = CliRunner().invoke(main, ["status", "--json"])
         assert result.exit_code == EXIT_AUTH
         assert '"auth"' in result.output and "loseit login" in result.output
 
-    def test_expiring_session_is_refreshed(self, isolated_session, monkeypatch):
-        from loseit.client.api import LoseItAPI
-        from loseit.client.session import Session, SessionStore
+    def test_expiring_session_relogs_in_from_credentials(self, isolated_session,
+                                                         monkeypatch):
+        from loseit.client.mobile import MobileClient, MobileSession
 
+        monkeypatch.setenv("LOSEIT_EMAIL", "a@example.com")
+        monkeypatch.setenv("LOSEIT_PASSWORD", "pw")
+        MobileSession(1, "u", {"liauth": make_jwt(NOW + timedelta(hours=3))}).save()
         fresh = make_jwt(NOW + timedelta(days=14))
-        SessionStore.save(Session(user_id=1, username="u", refresh_token="r1",
-                                  cookies={"liauth": make_jwt(NOW + timedelta(hours=3))}))
+        calls = {}
 
-        def fake_refresh(session, client):
-            session.cookies["liauth"] = fresh
-            SessionStore.save(session)
-            return True
-        monkeypatch.setattr(auth_mod, "refresh_session", fake_refresh)
-        api = LoseItAPI()
-        assert api._client.cookies.get("liauth") == fresh
-        assert SessionStore.load().cookies["liauth"] == fresh
+        def fake_login(self, email=None, password=None):
+            calls.update(email=email, password=password)
+            session = MobileSession(1, "u", {"liauth": fresh})
+            session.save()
+            self._session = session
+            return session
+
+        monkeypatch.setattr(MobileClient, "login", fake_login)
+        client = MobileClient()
+        assert client.session().cookies["liauth"] == fresh
+        # session() re-logs in with no args; login() itself resolves the
+        # stored credentials (env here, credentials.env in production)
+        assert calls == {"email": None, "password": None}
+        from loseit.client.mobile import load_credentials
+        assert load_credentials() == ("a@example.com", "pw")
+        assert MobileSession.load().cookies["liauth"] == fresh
 
     def test_refresh_session_posts_refresh_grant(self, isolated_session):
         from loseit.client.session import Session, SessionStore
@@ -331,27 +365,44 @@ class TestExpiryAndRefresh:
         session = Session(user_id=1, cookies={"liauth": "old"})
         assert auth_mod.refresh_session(session, httpx.Client()) is False
 
-    def test_server_auth_rejection_maps_to_auth_error(self, isolated_session):
-        from loseit.client.api import LoseItAPI, LoseItAuthError
-        from loseit.client.session import Session, SessionStore
+    def test_gateway_401_relogs_in_once_and_retries(self, isolated_session, monkeypatch):
+        """A 401 from the gateway triggers exactly one re-login + retry,
+        and the rotated session is persisted (mobile session lifecycle)."""
+        from loseit.client.mobile import MobileClient, MobileSession
 
-        SessionStore.save(Session(user_id=1, username="u", cookies={"sid": "s"}))
-        api = LoseItAPI()
-        api._client = httpx.Client(transport=httpx.MockTransport(
-            lambda r: httpx.Response(200, text=AUTH_EXCEPTION)))
-        with pytest.raises(LoseItAuthError, match="loseit login"):
-            api.call("getDailyDetailsForDate", api.token(), api.day_date(NOW.date()))
+        monkeypatch.setenv("LOSEIT_EMAIL", "a@example.com")
+        monkeypatch.setenv("LOSEIT_PASSWORD", "pw")
+        old = make_jwt(NOW + timedelta(days=7))
+        new = make_jwt(NOW + timedelta(days=14))
+        MobileSession(1, "u", {"liauth": old}).save()
+        state = {"posts": 0, "logins": 0}
 
-    def test_rotated_cookies_are_persisted(self, isolated_session):
-        from loseit.client.api import LoseItAPI
-        from loseit.client.session import Session, SessionStore
+        def handler(request):
+            if str(request.url).endswith("/account/login"):
+                state["logins"] += 1
+                return httpx.Response(200, json={"user_id": 1, "username": "u"},
+                                      headers=[("Set-Cookie", f"liauth={new}; Path=/")])
+            state["posts"] += 1
+            if state["posts"] == 1:
+                return httpx.Response(401)
+            return httpx.Response(200, content=b"SQLite format 3\x00" + b"y" * 10)
 
-        SessionStore.save(Session(user_id=1, username="u", cookies={"liauth": "old"}))
-        api = LoseItAPI()
-        api._keep_rotated_cookies(httpx.Response(
-            200, headers={"set-cookie": "liauth=new; Domain=loseit.com"},
-            request=httpx.Request("POST", api.WEB_SERVICE_URL)))
-        assert SessionStore.load().cookies["liauth"] == "new"
+        client = MobileClient(http=httpx.Client(transport=httpx.MockTransport(handler)))
+        assert client.download_snapshot().startswith(b"SQLite format 3")
+        assert state == {"posts": 2, "logins": 1}
+        assert MobileSession.load().cookies["liauth"] == new
+
+    def test_gateway_401_without_credentials_is_auth_error(self, isolated_session,
+                                                           monkeypatch):
+        from loseit.client.mobile import LoseItAuthError, MobileClient, MobileSession
+
+        monkeypatch.delenv("LOSEIT_EMAIL", raising=False)
+        monkeypatch.delenv("LOSEIT_PASSWORD", raising=False)
+        MobileSession(1, "u", {"liauth": make_jwt(NOW + timedelta(days=7))}).save()
+        client = MobileClient(http=httpx.Client(transport=httpx.MockTransport(
+            lambda r: httpx.Response(401))))
+        with pytest.raises(LoseItAuthError, match="401"):
+            client.download_snapshot()
 
 
 def test_no_proxy_bracketed_ipv6_is_dropped(monkeypatch):

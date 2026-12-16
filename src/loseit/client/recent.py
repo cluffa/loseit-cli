@@ -23,21 +23,57 @@ def _path():
     return session_mod.SESSION_DIR / "recent-foods.json"
 
 
+DEFAULT_ACCOUNT = "default"
+
+
+def _read_file() -> dict:
+    """The whole index file, normalized to per-account sections:
+    {"version": 2, "accounts": {<user id>: section}}. A legacy flat file
+    (written before the index was keyed by account) becomes the
+    'default' section — real accounts always load under their own key,
+    so one account's refresh can never prune another's recents (the
+    2026-12-16 test-account refresh wiped the production cache)."""
+    try:
+        raw = json.loads(_path().read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"version": 2, "accounts": {}}
+    if isinstance(raw, dict) and isinstance(raw.get("accounts"), dict):
+        return raw
+    if isinstance(raw, dict):
+        return {"version": 2, "accounts": {DEFAULT_ACCOUNT: raw}}
+    return {"version": 2, "accounts": {}}
+
+
 class RecentFoods:
-    def __init__(self, data: dict | None = None):
+    """One account's section of the index. `data` is the section itself
+    ({"refreshed_at": ..., "foods": {...}}); save() writes back only
+    this account's section, preserving every other account's."""
+
+    def __init__(self, data: dict | None = None, account: str = DEFAULT_ACCOUNT):
         self.data = data or {"refreshed_at": None, "foods": {}}
+        self.account = account
 
     @classmethod
-    def load(cls) -> "RecentFoods":
-        try:
-            return cls(json.loads(_path().read_text()))
-        except (FileNotFoundError, json.JSONDecodeError):
-            return cls()
+    def load(cls, account: str | None = None) -> "RecentFoods":
+        key = account or DEFAULT_ACCOUNT
+        return cls(_read_file()["accounts"].get(key), account=key)
+
+    @classmethod
+    def completion_data(cls) -> dict:
+        """Every account's foods merged (shell completion reads names
+        only; ranking always happens inside one account's section)."""
+        foods: dict = {}
+        for section in _read_file()["accounts"].values():
+            if isinstance(section, dict):
+                foods.update(section.get("foods", {}))
+        return {"foods": foods}
 
     def save(self) -> None:
+        store = _read_file()
+        store["accounts"][self.account] = self.data
         p = _path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(self.data))
+        p.write_text(json.dumps(store))
 
     @property
     def stale(self) -> bool:

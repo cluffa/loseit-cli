@@ -139,7 +139,7 @@ def json_option(f):
 def _recent_data() -> dict:
     try:
         from loseit.client.recent import RecentFoods
-        return RecentFoods.load().data
+        return RecentFoods.completion_data()
     except Exception:
         return {"foods": {}}
 
@@ -244,8 +244,14 @@ def main():
                    "browser: JSON, cookies.txt or a Cookie header ('-' reads stdin)")
 def login(browser: str | None, do_export: bool, import_blob: str | None,
           use_password: bool, cookie_file: str | None):
-    """Log in through a pop-up browser window (or headlessly, or import/export a session)."""
-    from loseit.client.auth import AuthManager
+    """Log in with email and password (the mobile API session).
+
+    The session is cached for its ~14-day life; later commands re-login
+    from LOSEIT_EMAIL / LOSEIT_PASSWORD or ~/.config/loseit/credentials.env
+    only when it has expired. --export/--import still handle the legacy
+    web-service session format for compatibility.
+    """
+    from loseit.client.mobile import LoseItError, MobileClient
     from loseit.client.session import Session, SessionStore
 
     if do_export:
@@ -268,12 +274,12 @@ def login(browser: str | None, do_export: bool, import_blob: str | None,
         click.echo(f"Imported session for {session.username} (ID: {session.user_id})")
         return
 
-    auth = AuthManager()
+    if cookie_file or browser:
+        fail("Browser/cookie login belonged to the retired LoseIt web service. "
+             "Use 'loseit login --password' instead.", EXIT_AUTH, "auth")
+
     try:
-        if cookie_file:
-            with click.open_file(cookie_file) as stream:
-                auth.login_from_cookies(stream.read())
-        elif use_password:
+        if use_password:
             interactive = sys.stdin.isatty()
             email = os.environ.get("LOSEIT_EMAIL") or (
                 click.prompt("LoseIt email", err=True) if interactive else "")
@@ -282,13 +288,16 @@ def login(browser: str | None, do_export: bool, import_blob: str | None,
             if not (email and password):
                 fail("Set LOSEIT_EMAIL and LOSEIT_PASSWORD (or run in a terminal to be prompted).",
                      EXIT_USAGE, "invalid")
-            auth.login_with_password(email, password)
-        elif browser:
-            auth.login_from_browser(browser)
+            session = MobileClient().login(email, password)
         else:
-            auth.login_with_window()
-    except OSError as e:
-        fail(f"Could not read cookies: {e}", EXIT_USAGE, "invalid")
+            client = MobileClient()
+            if client.has_auth():
+                session = client.session()
+            else:
+                session = client.login()
+        click.echo(f"Logged in as {session.username} (ID: {session.user_id})")
+    except LoseItError as e:
+        fail(str(e), EXIT_AUTH, "auth")
     except (RuntimeError, ValueError) as e:
         fail(str(e), EXIT_AUTH, "auth")
 
@@ -441,6 +450,38 @@ def food(food_id: str, as_json: bool):
         ["Amount", "Unit", "Calories"],
         [[f"{s['amount']:g}", s["unit"], f"{s['calories']:g}"] for s in d["servings"]],
         title=d["name"] + (f" ({d['brand']})" if d["brand"] else "")))
+
+
+@main.command("food-create")
+@click.argument("name")
+@click.option("--set", "nutrients", multiple=True, metavar="NAME=VALUE", required=True,
+              help="Nutrient per serving, e.g. --set calories=150 --set protein_g=6 "
+                   "(repeatable). Names: calories, fat_g, saturated_fat_g, cholesterol_mg, "
+                   "sodium_mg, carbs_g, fiber_g, sugar_g, protein_g")
+@click.option("--brand", default="", help="Brand / product name")
+@click.option("--icon", "category", default="Default",
+              help="Icon category (e.g. Milk, Cereal, Default)")
+@click.option("--amount", type=float, default=1.0, show_default=True,
+              help="Serving amount the nutrients describe")
+@click.option("--unit", default="Serving", show_default=True,
+              help="Serving unit the nutrients describe")
+@json_option
+@cli_error_handler
+def food_create(name: str, nutrients: tuple[str, ...], brand: str, category: str,
+                amount: float, unit: str, as_json: bool):
+    """Create a custom food with one serving size and its nutrients."""
+    from loseit.client.api import LoseItAPI
+
+    parsed: dict[str, float] = {}
+    for item in nutrients:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise ValueError(f"--set expects NAME=VALUE, got {item!r}")
+        parsed[key.strip()] = float(value)
+    result = LoseItAPI().create_custom_food(name, parsed, brand=brand,
+                                            category=category, unit=unit, amount=amount)
+    emit(result, as_json, lambda d: click.echo(
+        f"Created {d['name']} ({d['food_id']})"))
 
 
 @main.command("food-backup")

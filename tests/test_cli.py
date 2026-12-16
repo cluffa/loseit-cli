@@ -39,6 +39,12 @@ class TestCLI:
         result = runner.invoke(main, ["log", "--help"])
         assert result.exit_code == 0
 
+    def test_food_create_help(self, runner):
+        from loseit.cli.main import main
+        result = runner.invoke(main, ["food-create", "--help"])
+        assert result.exit_code == 0
+        assert "Create a custom food" in result.output
+
     def test_search_requires_auth(self, runner, tmp_path, monkeypatch):
         """Search should fail without authentication."""
         # Point at an empty dir — never touch the real ~/.config/loseit session
