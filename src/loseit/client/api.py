@@ -913,9 +913,18 @@ class LoseItAPI:
                        for k, v in totals.items()}
         if per_serving.get("calories") is None:
             raise ValueError("The ingredients have no nutrition data to build a recipe from")
-        if icon is None and auto_icon:
+        if icon is not None:
+            icon_info = {"icon": icon, "source": "explicit"}
+        elif auto_icon:
             picked = self.pick_icon(name)
-            icon = picked["icon"] if picked else None
+            if picked:
+                icon = picked["icon"]
+                icon_info = {"icon": icon, "source": "auto",
+                             "confidence": picked["confidence"]}
+            else:
+                icon_info = {"icon": None, "source": "auto", "suggested": None}
+        else:
+            icon_info = {"icon": None, "source": "none"}
         icon = icon or "Recipe"
         recipe_uid = mobile.new_entry_uid()
         now = mobile.now_ms()
@@ -962,7 +971,9 @@ class LoseItAPI:
             return bool(row) and d.food(recipe_uid) is not None
 
         self._send(build, verify)
-        return self.get_recipe(recipe_uid.hex())
+        out = self.get_recipe(recipe_uid.hex())
+        out["icon_pick"] = icon_info
+        return out
 
     def set_recipe_icon(self, ref: str, icon: str, all_versions: bool = False) -> dict:
         """Set a recipe's icon: the Recipe's imageName and its
@@ -1173,28 +1184,51 @@ class LoseItAPI:
 
     # ── writing ──
     def _send(self, build, verify) -> Diary:
-        """Send one bundle (built by `build(tx, factory)`), require the
-        ack, apply the acked transaction to the local snapshot (the app
-        updates its own database the same way), then refresh through the
-        sync pull and require `verify(diary)`."""
+        """Send one bundle (built by `build(tx, factory)`) and verify it
+        against server state.
+
+        The bundle carries the local snapshot's sync token, so if the
+        account changed elsewhere since the snapshot (app, another
+        device) the gateway rejects it with a conflict instead of
+        letting the write silently overwrite the newer state; the
+        snapshot is refreshed and the caller is told to re-run.
+
+        Verification deliberately does NOT read back a locally applied
+        copy of the write (the old flow did, which proved nothing):
+        the post-send refresh pulls the server's own transactions —
+        which echo the write back if the server committed it — and
+        `verify` runs against that. If the echo is not visible yet,
+        one full download decides before the write is declared
+        unsaved."""
         holder: dict = {}
 
         def _build(bundle):
             tx = self._client.new_transaction(bundle)
             holder["txid"] = tx.transactionId
-            holder["tx"] = tx
             build(tx)
 
-        acked, _ = self._client.send_bundle(_build)
+        try:
+            acked, _ = self._client.send_bundle(
+                _build, token=self._store.sync_token())
+        except mobile.SyncConflictError as e:
+            self._store.refresh()
+            raise LoseItError(
+                "The account changed in the app or on another device since "
+                "the last sync, so the write was not sent (it would have "
+                "overwritten the newer state). The snapshot is refreshed "
+                "now — re-run the command.") from e
         if holder.get("txid") not in acked:
             raise LoseItError("The gateway did not acknowledge the write; "
                               "nothing was verified as saved.")
-        self._store.apply_local([holder["tx"]])
         diary = self._diary(refresh=True)
-        if not verify(diary):
-            raise LoseItError("The write was acknowledged but did not appear "
-                              "in a fresh snapshot; treating it as not saved.")
-        return diary
+        if verify(diary):
+            return diary
+        self._store.refresh(force_download=True)
+        diary = self._diary()
+        if verify(diary):
+            return diary
+        raise LoseItError("The write was acknowledged but did not appear "
+                          "in the server's data; treating it as not saved.")
 
     def create_custom_food(self, name: str, nutrients: dict, brand: str = "",
                            category: str = "Default", unit: str = "Serving",
@@ -1433,10 +1467,24 @@ class LoseItAPI:
 
         if food is not None:
             item = parse_item(food)
-            if amount is not None or unit is not None or servings is not None:
-                item.amount, item.unit = (servings, None) if servings is not None else (amount, unit)
-            elif item.amount is None and item.unit is None:
-                item.amount, item.unit = round(float(row["Quantity"]), 4), row["MeasureName"]
+            if servings is not None:
+                item.amount, item.unit = servings, None
+            else:
+                if amount is not None:
+                    item.amount = amount
+                    if unit is None and item.unit is None:
+                        # --amount without --unit is in the entry's
+                        # logged unit (the --help contract) — NOT
+                        # servings of the new food. (The old code read
+                        # it as servings: "--amount 150" on a 150 g
+                        # entry logged 150 servings.)
+                        item.unit = row["MeasureName"]
+                if unit is not None:
+                    item.unit = unit
+                if amount is None and unit is None and item.amount is None \
+                        and item.unit is None:
+                    item.amount, item.unit = (round(float(row["Quantity"]), 4),
+                                              row["MeasureName"])
             choice = self.resolve_item(item)
             new_food = self._food_model(choice["food_id"])
             swap_sized, _ = self._serving_for(new_food, *_size_args(choice["amount"], choice["unit"]))
@@ -1445,12 +1493,26 @@ class LoseItAPI:
             replaced = {"entry_id": entry_uid.hex(), "name": old_food["name"] if old_food else ""}
         elif amount is not None or unit is not None or servings is not None:
             if old_food is not None:
-                sized, _ = self._serving_for(old_food, amount, unit, servings)
+                if amount is not None and unit is None and servings is None:
+                    # --amount alone is in the entry's logged unit (the
+                    # --help contract). Sizing it against the food's
+                    # default serving instead multiplies that serving —
+                    # the 150 g → 22,500 g blow-up class.
+                    logged_unit = row.get("MeasureName")
+                    if not logged_unit:
+                        raise LoseItError("The entry has no logged unit to "
+                                          "size the new amount in; give --unit.")
+                    sized, _ = self._serving_for(old_food, amount, logged_unit)
+                else:
+                    sized, _ = self._serving_for(old_food, amount, unit, servings)
                 overrides.update(self._sized_overrides(sized))
             else:
                 if unit is not None or servings is not None:
                     raise LoseItError("Changing the unit needs the entry's food, "
                                       "which is not in your foods list.")
+                if not row["Quantity"]:
+                    raise LoseItError("The entry's logged quantity is 0, so "
+                                      "it can't be rescaled by amount.")
                 ratio = amount / float(row["Quantity"])
                 overrides.update(self._scaled_overrides(row, ratio))
 

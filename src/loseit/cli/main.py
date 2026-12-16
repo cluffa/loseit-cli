@@ -112,6 +112,12 @@ def cli_error_handler(func):
             fail(str(e), EXIT_AUTH, "auth", as_json)
         except LoseItError as e:
             fail(str(e), EXIT_REJECTED, "rejected", as_json)
+        except (KeyError, IndexError) as e:
+            # Subclasses of LookupError, but from this codebase they mean
+            # an internal bug (a result dict read with the wrong key),
+            # not a missing food — never disguise one as "not found",
+            # especially after a write has already landed.
+            fail(f"Internal error: {type(e).__name__}: {e}", EXIT_ERROR, "error", as_json)
         except LookupError as e:
             fail(str(e.args[0] if e.args else e), EXIT_NOT_FOUND, "not_found", as_json)
         except ValueError as e:
@@ -562,9 +568,9 @@ def food_edit(food_id: str, nutrients: tuple[str, ...], servings: tuple[str, ...
               as_json: bool):
     """Edit a food's stored nutrients / serving sizes (backs the food up first).
 
-    Note: LoseIt's web service currently rejects food saves (it has no
-    saveFood method — the app edits foods through a different API), so the
-    edit fails with that explanation after the backup is written.
+    The edit is written through the mobile sync API (the same path the
+    app uses); the pre-edit state is backed up first and can be put
+    back with 'loseit food-restore'.
     """
     from loseit.client.api import LoseItAPI
 
@@ -583,8 +589,8 @@ def food_edit(food_id: str, nutrients: tuple[str, ...], servings: tuple[str, ...
     result = LoseItAPI().edit_food(food_id, nutrients=parsed, add_servings=added)
 
     def human(d):
-        click.echo(f"{d['after']['name']}: nutrient keys "
-                   f"{d['nutrient_keys_before']} → {d['nutrient_keys_after']}")
+        click.echo(f"{d['name']}: nutrients set {d['nutrients_set']}; "
+                   f"servings: {', '.join(d['servings'])}")
         click.echo(f"Backup: {d['backup']}")
 
     emit(result, as_json, human)
@@ -600,8 +606,8 @@ def food_restore(backup_file: str, as_json: bool):
 
     result = LoseItAPI().restore_food(backup_file)
     emit(result, as_json, lambda d: click.echo(
-        f"Restored {d['after']['name']} from {d['restored_from']} "
-        f"(safety backup: {d['safety_backup']})"))
+        f"Restored {d['name']} from {d['restored_from']} "
+        f"(safety backup: {d['backup']})"))
 
 
 @main.command()
@@ -881,12 +887,11 @@ def recipe_create(name: str, ingredients: tuple[str, ...], servings: float,
                                        icon=icon, auto_icon=not no_icon)
 
     def human(r):
-        d = r["created"]
-        click.echo(f"✓ Recipe {d['name']!r}: makes {d['servings']:g} {d['serving_unit']}, "
-                   f"{d['calories_per_serving']:g} cal/serving ({d['recipe_id'][:8]})")
-        for i in d["ingredients"]:
+        click.echo(f"✓ Recipe {r['name']!r}: makes {r['servings']:g} {r['serving_unit']}, "
+                   f"{r['calories_per_serving']:g} cal/serving ({r['recipe_id'][:8]})")
+        for i in r["ingredients"]:
             click.echo(f"  {i['amount']:g} {i['unit']} {i['name']} — {i['calories']:g} cal")
-        _human_icon(r.get("icon"))
+        _human_icon(r.get("icon_pick"))
     emit(result, as_json, human)
 
 

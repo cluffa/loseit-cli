@@ -159,17 +159,59 @@ def test_log_items_partial_failure(api, backend, monkeypatch):
     real_send = gateway.send_bundle
     calls = {"n": 0}
 
-    def flaky(build):
+    def flaky(build, **kwargs):
         calls["n"] += 1
         if calls["n"] == 2:
             raise LoseItError("gateway exploded")
-        return real_send(build)
+        return real_send(build, **kwargs)
 
     monkeypatch.setattr(gateway, "send_bundle", flaky)
     with pytest.raises(PartialLogError) as excinfo:
         api.log_items([parse_item("2 eggs"), parse_item("1 egg")],
                       None, ctx["today"], pending=False)
     assert len(excinfo.value.logged) == 1
+
+
+# ── write verification & conflict handling (Dec 16, 2026 fix pass) ──
+
+def test_send_carries_the_snapshot_sync_token(api, backend):
+    _, gateway, ctx = backend
+    api.get_daily_summary(ctx["today"])          # prime the snapshot + meta
+    api._store._write_meta(sync_token=424242)
+    api.log_food(EGG_ID, amount=1, unit="each", meal_type="lunch",
+                 target_date=ctx["today"], pending=False)
+    assert gateway.sent_tokens[-1] == 424242
+
+
+def test_send_conflict_refreshes_and_refuses(api, backend, monkeypatch):
+    from loseit.client import mobile
+    _, gateway, ctx = backend
+    before = api.get_daily_summary(ctx["today"])["calories_consumed"]
+
+    def conflict(build, **kwargs):
+        raise mobile.SyncConflictError("409")
+
+    monkeypatch.setattr(gateway, "send_bundle", conflict)
+    with pytest.raises(LoseItError, match="changed in the app"):
+        api.log_food(EGG_ID, amount=1, unit="each", meal_type="lunch",
+                     target_date=ctx["today"], pending=False)
+    assert api.get_daily_summary(ctx["today"])["calories_consumed"] == before
+
+
+def test_send_verifies_against_server_state_not_local_copy(api, backend, monkeypatch):
+    _, gateway, ctx = backend
+
+    def dropping(build, **kwargs):
+        req_holder = {}
+        from loseit.client import mobile as m
+        req = m.proto_classes()["request"]()
+        build(req)
+        return [tx.transactionId for tx in req.transactions], 999
+
+    monkeypatch.setattr(gateway, "send_bundle", dropping)
+    with pytest.raises(LoseItError, match="did not appear in the server's data"):
+        api.log_food(EGG_ID, amount=1, unit="each", meal_type="lunch",
+                     target_date=ctx["today"], pending=False)
 
 
 def test_log_snack_slot(api, backend):
@@ -190,6 +232,30 @@ def test_edit_amount(api, backend):
     out = api.edit_entry(milk_id, ctx["today"], amount=8, unit="fl oz")
     assert out["updated"]["calories"] == 80.0
     assert out["day"]["calories_consumed"] == 370.0
+
+
+def test_edit_amount_without_unit_uses_the_logged_unit(api, backend):
+    # --amount alone means "in the logged unit" (the --help contract):
+    # the milk entry is logged in Fluid ounces, so 8 = 8 fl oz = 80 cal.
+    # The old code sized it as 8 of the default serving (a Cup) = 640.
+    _, _, ctx = backend
+    milk_id = ctx["ids"]["milk"].hex()
+    out = api.edit_entry(milk_id, ctx["today"], amount=8)
+    assert out["updated"]["calories"] == 80.0
+    assert out["updated"]["amount"] == 8.0
+    assert out["updated"]["unit"] == "Fluid ounce"
+
+
+def test_edit_swap_amount_without_unit_uses_the_logged_unit(api, backend):
+    # Same contract on a food swap: the syrup entry is logged as
+    # 1 Fluid ounce; --food milk --amount 8 (no --unit) is 8 fl oz of
+    # milk = 80 cal, not 8 servings of milk's default (Cup) = 640.
+    _, _, ctx = backend
+    syrup_id = ctx["ids"]["syrup"].hex()
+    out = api.edit_entry(syrup_id, ctx["today"], food="milk", amount=8)
+    assert out["updated"]["status"] == "replaced"
+    assert out["updated"]["name"] == "CarbMaster Vanilla Milk"
+    assert out["updated"]["calories"] == 80.0
 
 
 def test_edit_meal_drops_snack_slot(api, backend):

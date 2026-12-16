@@ -40,7 +40,7 @@ CREATE TABLE EntityValues (EntityId BLOB, EntityType INTEGER, Name TEXT, Value T
     Deleted INTEGER, LastUpdated INTEGER);
 CREATE TABLE CustomFoods (UniqueId BLOB PRIMARY KEY, Name TEXT, Visible INTEGER,
     Deleted INTEGER, EditingQuantity REAL, LastUpdated INTEGER);
-CREATE TABLE ExerciseLogEntries (UniqueId BLOB, Date INTEGER, Deleted INTEGER,
+CREATE TABLE ExerciseLogEntries (UniqueId BLOB PRIMARY KEY, Date INTEGER, Deleted INTEGER,
     ExerciseName TEXT, CaloriesBurned REAL, Minutes REAL);
 CREATE TABLE DailyLogEntries (Date INTEGER PRIMARY KEY, BudgetCalories REAL,
     CurrentEER REAL, FoodCalories REAL);
@@ -49,7 +49,7 @@ CREATE TABLE RecordedWeights (UniqueId BLOB, Date INTEGER, Weight REAL, Deleted 
 CREATE TABLE Recipes (UniqueId BLOB PRIMARY KEY, Name TEXT, Brand TEXT, ImageName TEXT,
     Deleted INTEGER, Created INTEGER, EditingQuantity REAL, RecipeMeasureId INTEGER,
     PortionQuantity REAL, PortionMeasureId INTEGER, Notes TEXT);
-CREATE TABLE RecipeIngredients (UniqueId BLOB, RecipeUniqueId BLOB, FoodUniqueId BLOB,
+CREATE TABLE RecipeIngredients (UniqueId BLOB PRIMARY KEY, RecipeUniqueId BLOB, FoodUniqueId BLOB,
     Quantity REAL, MeasureName TEXT, Deleted INTEGER,
     {", ".join(f"{c} REAL" for c in _NUT_COLS)});
 """
@@ -188,6 +188,7 @@ class FakeGateway:
     def __init__(self, db_path: Path):
         self.db_path = db_path
         self.bundles: list = []
+        self.sent_tokens: list = []
         self.pending: dict[bytes, bool] = {}
         self.token = 7
 
@@ -216,10 +217,11 @@ class FakeGateway:
         tx.version = mobile.TX_VERSION
         return tx
 
-    def send_bundle(self, build):
+    def send_bundle(self, build, token=None):
         req = mobile.proto_classes()["request"]()
         req.databaseUserId = 4242
-        req.syncToken = self.token
+        req.syncToken = self.token if token is None else token
+        self.sent_tokens.append(req.syncToken)
         build(req)
         self.bundles.append(req)
         con = sqlite3.connect(self.db_path)
