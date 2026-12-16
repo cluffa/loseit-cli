@@ -1,89 +1,175 @@
 # HANDOFF — loseit-cli
 
-**Last updated:** 2026-11-18 · **Branch:** `main` · public repo
+**Last updated:** 2026-12-16 · **Branch:** `main` · public repo
 
 ## What this is
 
-An agent-first Python CLI for LoseIt.com: log/edit/delete foods by plain text in one call, read day summaries, recents and weigh-ins. It speaks LoseIt's private GWT-RPC protocol, using field layouts extracted automatically from LoseIt's own JavaScript.
+An agent-first Python CLI for Lose It!: log/edit/delete foods by plain text in
+one call, read day summaries, recents, recipes and weigh-ins. Since December
+2026 it speaks the **mobile app's** protocol — Lose It! retired the GWT-RPC
+web service the original client was built on (every method now answers
+"IncompatibleRemoteServiceException: The loseit.com web app has moved to
+my.loseit.com"). The GWT-era modules (`client/auth.py`, `client/session.py`,
+`client/gwt_schema.py`) are still in the tree but are not imported by the
+mobile backend; the legacy `login --export/--import/--cookies` options belong
+to them and do not carry the mobile session.
+
+Deep protocol notes from the rebuild live outside the repo:
+`~/workspace/loseit-mobile-api/` (`PHASE2A.md`, `RECOVERY.md`,
+`PHASE2B.md`, `APP-PARITY-DONE.md`, `FITNOW-SEARCH-DONE.md`).
 
 ## Quick start
 
 ```bash
 cd loseit-cli && uv venv && uv pip install -e . pytest
-.venv/bin/loseit login            # pop-up Chrome window; log in; session saved
+LOSEIT_EMAIL=... LOSEIT_PASSWORD=... .venv/bin/loseit login --password
 .venv/bin/loseit log "lunch: 150g chicken breast" "2 eggs"
 .venv/bin/loseit summary --date yesterday
-.venv/bin/pytest tests/ -q        # 240 passed
+.venv/bin/pytest tests/ -q        # 347 passed
 ```
 
 ## Commands (agent-first)
 
-**Agent skill: `src/loseit/skill/SKILL.md`** (`loseit skill install`). Output is JSON whenever stdout isn't a terminal (or `--json`, or `LOSEIT_OUTPUT=json|human`). Errors are JSON on stderr: `{"error": {"type", "message"}}`. Exit codes: 2 invalid/usage, 3 auth, 4 not found/ambiguous, 5 rejected by LoseIt, 6 network, 1 other. Dates: `today|yesterday|tomorrow|±N|YYYY-MM-DD`.
+**Agent skill: `src/loseit/skill/SKILL.md`** (`loseit skill install`). Output
+is JSON whenever stdout isn't a terminal (or `--json`, or
+`LOSEIT_OUTPUT=json|human`). Errors are JSON on stderr:
+`{"error": {"type", "message"}}`. Exit codes: 2 invalid/usage, 3 auth,
+4 not found/ambiguous, 5 rejected by LoseIt, 6 network, 1 other. Internal
+bugs (KeyError/IndexError) exit 1 as `error`, never disguised as `not_found`.
+Dates: `today|yesterday|tomorrow|±N|YYYY-MM-DD`.
 
 | Command | Notes |
 |---|---|
-| `log ITEM...` | ITEM = `"[meal:] [amount][unit] food [~CAL cal]"` or a food id (prefix ok for recent/searched foods). Resolves via recents → search; a calorie hint picks the closest candidate. Count units (can/bottle/each) fall back to the best match's own unit, with a note. No amount = last amount used. Everything is planned and validated before any write; `--dry-run`. Returns entries (+`notes`, `alternatives` with calories) and day totals. |
-| `edit ENTRY` | ENTRY = entry id prefix or food name. `--amount/--unit/--servings/--meal/--move-to`; `--food X` swaps the food (new entry + delete), keeping the meal and amount. |
-| `delete ENTRY...` / `--all` | `--meal` narrows names or `--all`. |
+| `log ITEM...` | ITEM = `"[meal:] [amount][unit] food [~CAL cal]"` or a food id (prefix ok). Resolves recents → local snapshot → live search; a calorie hint picks the closest candidate. Count units fall back to the match's own unit, with a note; a candidate that truly comes in the requested unit beats a unit-swapped default serving. Per-unit calorie outliers vs same-unit peers (<0.6× or >2.5× the median) are swapped out with a note. No amount = last amount used. All items are planned before any write; `--dry-run`. `--pending`/`--counted` control the planned-vs-eaten flag (future dates are pending by default). |
+| `edit ENTRY` | ENTRY = entry id prefix or food name. `--amount` without `--unit` is in the entry's **logged unit** (plain edits and `--food` swaps alike). `--servings` = count of the food's default serving. `--meal`, `--move-to`; `--food X` swaps the food in one upsert, keeping meal and (unless overridden) amount. |
+| `delete ENTRY...` / `--all` | `--meal` narrows names or `--all`. Deletes are full-object tombstones. |
 | `copy --from D [--meal M] [--date D2] [--to-meal M2]` | copy a meal/day. |
-| `status`, `summary` | day totals (+ entries with ids). |
-| `recent [QUERY]` | the user's foods ranked like the app (match, recency, frequency). |
-| `search`, `food ID`, `weight [--days]` | search DB (each hit has a default `serving` + `calories` via parallel getFood), serving sizes, weigh-ins. |
-| `recipes [QUERY] [--all]`, `recipe REF [--all]` | list recipes (name, servings, cal/serving, recipe id, `current`, `created`) / show one (ingredients, instructions, per-serving nutrients). Like the app, listing and name resolution default to current versions only; `--all` includes superseded versions. REF = name (best match among current) or recipe id prefix (an id reaches any version). A name matching only retired versions errors and points at `--all`. |
-| `recipe-create NAME --servings N [--instructions "..."] INGREDIENT...` | create via `saveRecipe`; ingredients are log-style items resolved like `log`. New recipes are counted in Servings and flagged current. |
-| `recipe-delete REF [--all]` | delete via `removeRecipe` (no confirmation, like `delete`); same current-first resolution as `recipe`. Recipes can also be logged: `log` by recipe food id (prefix ok once seen) sizes them from the recipe itself. |
-| `completion [zsh\|bash\|fish]` | shell completion script (Click); completers in `main.py` read only the local recents index (foods, entries on `--date`, date words). Enable with `eval "$(loseit completion zsh)"` in ~/.zshrc. |
-| `login [--browser X] [--password] [--cookies F] [--export] [--import S]` | `--password`: headless HTTP login from LOSEIT_EMAIL/LOSEIT_PASSWORD. `--cookies`: import a browser cookie export. `LOSEIT_SESSION` env var = exported session for headless agents. |
+| `status`, `summary` | day totals (+ entries with ids, `pending` flags). |
+| `recent [QUERY]` | the user's foods ranked (match, recency, frequency), from the snapshot's log history. |
+| `search QUERY [--live]`, `food ID` | search is local-first: the snapshot answers on a strong match; `--live` (or a `--brand` filter) merges the live fitnow database search. `food` shows serving sizes + nutrients (absent nutrients are missing keys, not zeros — summaries zero-fill). |
+| `barcode CODE`, `nl "TEXT"` | live barcode lookup; free-text → foods. Their results register in the fitnow model cache, so the printed id prefixes log directly. |
+| `food-create`, `food-backup ID`, `food-edit ID --set k=v [--add-serving "1 Fluid ounce"]`, `food-restore FILE` | custom foods; edits write the food back as an ActiveFood upsert through the gateway, always after a backup (0600 JSON in `~/.config/loseit/food-backups/`). |
+| `weight [--days N] [--set LB] [--delete]` | weigh-ins; set/delete write through the gateway. |
+| `recipes [QUERY] [--all]`, `recipe REF [--all]` | list/show recipes (servings, cal/serving, recipe id, `current`, `created`). Current versions only by default, like the app; `--all` includes retired versions. REF = name (best current match) or recipe id prefix (reaches any version). |
+| `recipe-create NAME --servings N [--instructions "..."] [--icon ICON \| --no-icon] INGREDIENT...` | one gateway bundle: Recipe + RecipeIngredients + the recipe's own ActiveFood. Icon auto-picked from database evidence unless told otherwise; result carries `icon` + `icon_pick`. |
+| `recipe-delete REF [--all]`, `recipe-icon REF [ICON]`, `icons [QUERY]` | delete (tombstones recipe + ingredients + its ActiveFood); set icon (writes BOTH the Recipe imageName and the ActiveFood category — the two-field rule); browse the icon vocabulary. |
+| `completion [zsh\|bash\|fish]` | shell completion; completers read only the local recents index. |
+| `login --password` | the working login: `POST api.loseit.com/account/login`, env credentials, session cached at `~/.config/loseit/mobile-session.json` (0600). 14-day JWT, no refresh token. |
 
 ## Architecture
 
 ```
-cli/main.py ── client/api.py ──┬─ gwt_schema.py  (extract layouts from JS; decode/encode RPC)
-   formatting.py   parse.py ───┤   recent.py     (local recents index, ranking)
-                               ├─ auth.py        (window/browser-cookie login, app version discovery)
-                               └─ session.py     (~/.config/loseit/session.json, LOSEIT_SESSION)
+cli/main.py ── client/api.py ──┬─ mobile.py    (gateway client, snapshot store, sync, proto builders)
+   formatting.py   parse.py ───┤   recent.py   (local recents index, ranking)
+                               ├─ fitnow.py    (live food-database search + barcode)
+                               └─ icons.py     (icon vocabulary + evidence-based picking)
 ```
 
-- **`gwt_schema.py`**: builds `{"types", "methods"}` from the permutation script plus its deferred fragments (`deferredjs/<perm>/1..N.cache.js`). Each type's `instantiate`, `deserialize` and `serialize` function is compiled to ops (`i d l s b o n`, `rep`/`arr` loops) by recognizing the stream primitives by body shape. Service proxies give each method's parameter types, including overloads. `ResponseDecoder` reads `//OK[...]` (including chunked `.concat(...)`) back to front and fails if anything is left unread. `RequestDecoder`/`RequestEncoder` round-trip all 69 recorded requests byte for byte. Cached as `~/.config/loseit/gwt-schema-<perm>.json`; rebuilt automatically after LoseIt redeploys (login re-discovers the permutation and policy hash).
-- **`api.py`**: `call(method, *params)` takes the types from the method table, retries timeouts only for `get*`/`search*`, and maps `//EX` to `LoseItError`. Field positions are documented in docstrings (`summarize_daily_details`, `summarize_food`, `build_serving_size`, `get_weight_history`).
-- **`recent.py`**: `~/.config/loseit/recent-foods.json`. It's fed by every day fetched, and backfilled over 30 days with one range call when older than 6 h. It also remembers the last 500 search hits (`seen`) so their id prefixes resolve.
-- **Resolution (`api.resolve_item`)**: candidates = up to 4 recents (+ 8 search hits when there's no recent fit or a calorie hint). `_estimate_calories` fetches them in parallel and marks whether the unit fits. Choice: closest to the hint, else the top candidate, else the first exact unit fit; otherwise an error listing the matches. A hint counts as met within 10% (min 10 cal); if no candidate meets it, up to 2 respellings learned from result names (`parse.query_variants`: "peanutbutter" ↔ "peanut butter") are searched too. A swapped count unit that doesn't match the hint is rejected. Entries over 2000 cal get a "check the amount" note.
+- **`mobile.py`**: `MobileClient` (login, gateway POSTs, bundle/pull/download),
+  `SnapshotStore` (the SQLite read model + sync token in
+  `snapshot-meta.json`), `Diary` (read queries over the snapshot),
+  `EntryFactory` (protobuf builders for entries, foods, recipes, weights),
+  and `apply_transactions` (sync upserts). The proto schema is
+  `UserDatabase.proto`, recovered from the app.
+- **Read model:** bootstrap = full database download
+  (`POST user/database?newschema` → SQLite) + head sync token; steady state =
+  sync pulls (`pull_changes`) applying `transactionsToSync`. `deleteByIds`
+  payloads in pulls are counted and **never applied** (see Safety). The app's
+  DB ships without secondary indexes, so the store adds local-only indexes to
+  its cache file (`FoodLogEntries(FoodUniqueId, Deleted, Date)`, `(Date,
+  Deleted)`, `ActiveFoodServings(FoodUniqueId, Deleted)`); without them an
+  all-foods search took ~30 s of SQLite time. In the real schema `UniqueId`
+  is the primary key of every UUID table (verified 2026-12-16, zero
+  duplicates); sync upserts nevertheless delete-then-insert by `UniqueId`
+  so they don't depend on it.
+- **Writes:** one transaction per bundle, app discipline: `version = 2`,
+  `context.locallyMigratedRecord`, `context.created`, `food.productName`,
+  populated nutrient values; never `foodCurationLevel`. Multi-item logs send
+  one bundle per item (each independently verified).
+- **Verification:** `_send` requires the gateway ack, then verifies against
+  the post-send sync pull — the server's own transactions echo the write
+  back (verified live) — with one forced full download as fallback. It never
+  reads back a locally applied copy.
+- **Conflicts:** bundles carry the snapshot's sync token (not the head
+  token), so the gateway's HTTP 409 fires when the account changed since
+  the snapshot. On 409 the store refreshes and the write is refused with a
+  re-run message (`SyncConflictError`).
+- **Resolution (`api.resolve_item` / `plan_items`):** recents first, then
+  snapshot search ranked by word match (the food the query is *about* —
+  category/first-word match — ranks first; transformed forms like
+  chips/cake rank below plain forms), then live fitnow results. Live
+  searches are cached per process; non-id item queries are prefetched in
+  parallel. Logging a fitnow-only food registers it (ActiveFood + servings)
+  in the same bundle.
+- **Pending:** the snapshot has no pending flag; an overlay from
+  `GET /me/profile` supplies it for recent days, else "future date ⇒
+  pending". Summaries exclude pending foods from totals.
 
-## Key protocol facts (verified live)
+## Key protocol facts (verified live, Dec 2026)
 
-- **Auth:** cookies (`liauth`, `fn_auth`, `JSESSIONID`, …) plus `X-GWT-Permutation`. Login is `POST api.loseit.com/account/login` (form: `grant_type=password`, `username`, `password`). The web form adds a reCAPTCHA Enterprise token, but the API answers without one (an unknown account gets `404 invalid_grant NOT_FOUND`). `liauth`/`fn_auth` hold the same JWT, with `exp` set 14 days after login; it isn't extended by use. A successful login (verified 2026-10-21) returns 200 with tokens only in Set-Cookie (`liauth`, `fn_auth`, `fn_authed`, `Max-Age=1209600`) and JSON `{user_id, username}`. There's no refresh or access token, so the `grant_type=refresh_token` path, which takes `access_token` + `refresh_token`, stays dormant. Session checks load `/index.jsp`: `/` is now an edge-cached marketing page with no embedded user data, whatever the cookies are. `UserAuthenticationFailedException` → `LoseItAuthError` → exit 3.
-- **`DayDate`:** (java.util.Date at local midnight, days since **2000-12-31**, hoursFromGMT).
-- **`ServiceRequestToken`:** (null, UserId(id, username, hoursFromGMT)).
-- **Logging:**
-  1. `getFood` returns the serving options. Each reads "`[4]` of unit `[2]` = `[3]` base servings".
-  2. `getUnsavedFoodLogEntry(token, foodKey, null, name)` returns a pre-filled entry with a fresh key.
-  3. Set the context: `[1]` day, `[4]=-1`, `[8]` meal.
-  4. Set `FoodServingSize` (`[0]` base servings, `[5]` amount) and `FoodNutrients[1]` = base servings.
-  5. Call `updateFoodLogEntry` (single-entry overload).
-- **Moves:** changing an entry's day in place leaves a stale copy on the old day. A move is therefore a new entry plus `deleteFoodLogEntry` of the original.
-- **Nutrients:** `FoodNutrients` = ([0] servings the values are for, [1] servings logged, [2] {FoodMeasurement: value}); total = value × [1]/[0]. FoodMeasurement: 0 kcal, 3 fat, 4 sat fat, 8 chol, 9 sodium, 10 carbs, 11 fiber, 12 sugar, 13 protein. FoodLogEntryType: 0 breakfast, 1 lunch, 2 dinner, 3 snacks. FoodMeasure names and sizes are in `api._MEASURES`.
-- **Day totals:** budget = `DailyLogEntry[6]` (`DailyLogGoalsState[0]`, matches the budget the app shows), burn target = `DailyLogGoalsState[1]` (`CalorieBurnMetrics[1]`), food kcal = `DailyLogEntry[4]`. Deficit = burn − budget.
-- **Weigh-ins:** `getDailyDetailsIncludingPendingForDateRange(token, Integer userId, from, to)` returns `DailyDetails[]`, where `[10]` is the day's `RecordedWeight`.
-- **Recipes (verified live 2026-11, create + delete round-trip):** `getRecipes(token)` returns the `Recipe[]` array object (its `[0]` is the list). `Recipe`: `[0]` ActiveFood (`[1]` FoodIdentifier with category "Recipe" and the food key at `[9]`; `[2]` FoodServing whose FoodNutrients are the WHOLE recipe's totals, base = logged = 1), `[4]` servings the recipe makes (counted in the `[9]` FoodMeasure), `[6]` RecipeIngredient array, `[8]` instructions, `[10]` serving size amount (boxed), `[11]` serving size measure, `[13]` created ms, `[14]` recipe key (== food key). Per-serving nutrients = totals / `[4]`. `RecipeIngredient`: `[1]` FoodIdentifier, `[2]` FoodServing for the amount used, `[6]` owning recipe's key, `[7]` food's created ms, `[8]` own key. `saveRecipe(token, Recipe)`: the server rejects null keys — give the recipe a fresh random key shared by FoodIdentifier/ActiveFood/`[14]`, each ingredient its own key with `[6]` pointing back. `removeRecipe(token, Recipe[])` takes the array GObject (`fields = [[recipe]]`), not a Python list. Recipe foods have NO `getFood` result (it returns null), but `getUnsavedFoodLogEntry` accepts recipe keys, so logging works: `api._recipe_food` synthesizes a FoodForFoodDatabase from the recipe (one option, "1 \<serving unit\>", per-serving nutrients) for sizing. Nutrient map values must stay BoxedFloat with their `java.lang.Double` signature or the encoder fails.
-- **Recipe versioning (verified live 2026-11):** LoseIt never edits a recipe in place — every edit saves a NEW Recipe object, and all versions stay on the server (`getRecipes` returns every version ever saved; Alex's account: 302 objects). Versions of a recipe are linked ONLY by sharing a name — no version number, no parent pointer. The current-version marker is ActiveFood `[6]` and `[7]` (bools, always equal): exactly 130 of Alex's 302 are current, matching the app's recipe list, which shows only current versions. `Recipe[13]` is each version's creation time (epoch ms, mirrored at ActiveFood `[8]` / FoodIdentifier `[8]`); summaries expose it as `created` (UTC date) plus a `current` bool. Quirks: 14 names have 2–3 versions flagged current at once, 9 names have NO current version (retired in the app but still on the server, still reachable/loggable by id), and the newest version is the current one in most but not all name groups. CLI behavior mirrors the app: `recipes`/`recipe`/`recipe-delete` default to current versions, `--all` covers everything (current preferred on ties), name resolution against only-retired matches errors with a pointer to `--all`, and an explicit id prefix reaches any version. `create_recipe` sets ActiveFood `[6]`/`[7]` explicitly — its template may be a superseded version with them cleared. ActiveFood `[5]` is an unidentified int (it climbs with reuse but is NOT a version index); don't surface it as one.
+- **Auth:** `POST https://api.loseit.com/account/login`
+  (`grant_type=password`) → `liauth` + `fn_auth` ES384 JWT cookies, 14-day
+  fixed expiry, no refresh token. Login is Cloudflare rate-limited on
+  repeats — cache the session; don't re-login per command.
+- **Gateway:** `POST https://gateway.loseit.com/user/loseItTransactionBundle`
+  (protobuf `DataTransferRequest/Response`); sync tokens are millisecond
+  timestamps. No certificate pinning.
+- **Day numbers:** days since **2000-12-31**. Meal types 0–3
+  (breakfast/lunch/dinner/snacks); snack slots live in `EntityValues`
+  (`FoodLogTypeExtra`: 1 morning, 2 afternoon, 3 late; main meals carry 3).
+- **Exercise credit:** the app credits only the "Garmin Adjustment" entry
+  (total burn − target burn); synced workout entries are inside that burn
+  and must not be added on top (the CLI's original ~2× bug).
+- **Recipes:** one Recipe object per version, all sharing the recipe's
+  UniqueId with its ActiveFood; per-serving nutrients = totals / servings.
+  Icons live in two fields (Recipe.imageName + ActiveFood category) and
+  must be written together.
+- **Sparse nutrients:** a food's nutrient map omits absent keys entirely;
+  a missing nutrient is not a stored zero (that's why the app shows
+  blanks). The CLI's summary view zero-fills — check the raw map before
+  calling macros complete.
+
+## Safety rules (learned the hard way, Dec 16, 2026)
+
+- **Never send `deleteByIds`.** Modern rows all carry legacy int id `-1`;
+  one `deleteByIds {id: -1, tableName: "FoodLogEntries"}` tombstoned the
+  user's entire 15,448-entry diary. It was restored the same day via
+  app-faithful re-upload, but the entries' food links were damaged (all
+  point at one food) and only a Lose It! support rollback can restore
+  them exactly. Deletes are full-object tombstones, always.
+- **All live testing/probing happens on the dedicated test account**
+  (credentials in `~/.config/loseit/test-account.env`), never the user's
+  production account. Production food logging at the user's direction is
+  normal operation.
+- Local client state (session + snapshot) is account-bound; re-login when
+  switching accounts. `SnapshotStore.ensure()` refuses a snapshot bound
+  to a different account.
 
 ## Tests
 
-`.venv/bin/pytest tests/ -q` → **297 passed**. `tests/conftest.py` isolates every test from the real `~/.config/loseit` and installs the schema fixture (`tests/fixtures/gwt_schema.json`, regenerate from live JS if LoseIt changes types). `test_api.py` runs log/edit/move/delete/copy against a fake server built from HAR fixtures and asserts on the decoded requests.
+`.venv/bin/pytest tests/ -q` → **347 passed**. `tests/conftest.py` isolates
+every test from the real `~/.config/loseit`. `tests/mobile_fakes.py` builds
+a fixture database (schema mirrors the real one, incl. `UniqueId` primary
+keys) plus a `FakeGateway` that applies bundles to it server-side;
+`test_api.py` / `test_recipes.py` / `test_food_edit.py` / `test_flow.py`
+exercise log/edit/swap/delete/copy/recipes/food edits and the write
+verification + conflict behaviour against it. The legacy GWT fixture tests
+remain for the retired modules.
 
 ## Known gaps / non-goals
 
-- **Weight logging:** not implemented. `saveRecordedWeight(token, double, DayDate)` exists, but there's no delete method, so it couldn't be tested safely.
-- **Not supported yet:** exercise logging, custom foods, water and notes.
-- **Recipe create from scratch:** `create_recipe` models the new Recipe on an existing one (opaque fields inherited). An account with no recipes at all takes a from-scratch path with the same layout — unverified, since it can't be tested without deleting the user's recipes.
-- **Session expiry:** the shape of an expired-session response hasn't been observed; HTTP 401/403 are mapped to the auth exit code.
-
-## Next steps
-
-1. Weight logging (`saveRecordedWeight`), once there's a safe way to undo it.
-2. Exercise logging (`saveCustomExerciseLogEntry`, `updateExerciseLogEntry`, `deleteExerciseLogEntry`).
-3. Custom foods if wanted.
+- **Exercise logging:** read-only (entries arrive via Garmin/device sync).
+- **Goal/budget editing:** the mobile write path for goals isn't mapped.
+- **Not implemented:** image-to-food, recipe import from URL/text via the
+  app's REST helpers.
+- **`x-Loseit-HoursFromGMT` is hardcoded to `-5`** in gateway headers —
+  wrong during daylight saving; untested whether the server uses it for
+  day assignment.
+- `fill_database_food` (used when registering a live-search food) resets
+  usage metadata (`totalUsages`, `visibleInMyFoods`) when reused for food
+  edits — flagged in the Dec 16, 2026 code reviews, not yet fixed.
 
 ## Dependencies
 
-httpx, click, rich, browser-cookie3 (`--browser`), playwright (login window; uses installed Chrome via `channel="chrome"`). Python ≥3.10, uv + hatchling. Test fixtures were extracted from a recorded HAR (`scripts/extract_fixtures.py`) and scrubbed of account identifiers. HAR files hold live session cookies: `*.har` is gitignored; never commit one.
+httpx, click, protobuf. Python ≥3.10, uv + hatchling. (Playwright /
+browser-cookie3 remain only for the retired GWT login paths.)

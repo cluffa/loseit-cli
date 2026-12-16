@@ -38,12 +38,13 @@ Quick reference (JSON output when piped; dates: today|yesterday|tomorrow|±N|YYY
   loseit delete ENTRY... | --all [--meal M]   [--date D]
   loseit copy --from D [--meal M] [--date D2] [--to-meal M2]   copy a meal/day
   loseit recent [QUERY]                 your foods, most recent first
-  loseit search QUERY                   foods with default serving + calories
+  loseit search QUERY [--live]          foods with default serving + calories
+                                        (local snapshot first; --live merges the live database)
   loseit food ID                        a food's serving sizes and nutrition
   loseit food-backup ID                 dump a food's full object to ~/.config/loseit/food-backups/
   loseit food-edit ID --set protein_g=0 [--add-serving "1 Fluid ounce"]
                                         edit a food's nutrients/servings (backs up first;
-                                        the web service currently rejects food saves)
+                                        writes through the mobile sync API)
   loseit food-restore FILE              write a food backup back (backs up current state first)
   loseit recipes [QUERY] [--all]        your recipes, current versions (--all: every version)
   loseit recipe REF [--all]             one recipe: ingredients, instructions, nutrition
