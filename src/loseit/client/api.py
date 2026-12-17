@@ -1187,11 +1187,22 @@ class LoseItAPI:
         """Send one bundle (built by `build(tx, factory)`) and verify it
         against server state.
 
-        The bundle carries the local snapshot's sync token, so if the
-        account changed elsewhere since the snapshot (app, another
-        device) the gateway rejects it with a conflict instead of
-        letting the write silently overwrite the newer state; the
-        snapshot is refreshed and the caller is told to re-run.
+        The bundle carries the local snapshot's sync token, so the
+        snapshot is first brought current with a delta pull: inside
+        SNAPSHOT_TTL `ensure()` serves the cache without pulling, and a
+        write based on a token the server head has moved past (the app
+        wrote since) is dropped by the gateway. If the account still
+        changed between that pull and the send, the gateway rejects the
+        bundle with a conflict instead of letting the write silently
+        overwrite the newer state; the snapshot is refreshed and the
+        caller is told to re-run.
+
+        A stale token can also be dropped silently — HTTP 200, a new
+        token, but our transactionId missing from the ack list (seen
+        live, Dec 16, 2026). On that, the snapshot is force-downloaded
+        (resyncing the token to the head), a fresh transaction is built
+        and the bundle is retried ONCE; only a second unacknowledged
+        send is reported as a failure.
 
         Verification deliberately does NOT read back a locally applied
         copy of the write (the old flow did, which proved nothing):
@@ -1207,19 +1218,26 @@ class LoseItAPI:
             holder["txid"] = tx.transactionId
             build(tx)
 
-        try:
-            acked, _ = self._client.send_bundle(
-                _build, token=self._store.sync_token())
-        except mobile.SyncConflictError as e:
-            self._store.refresh()
-            raise LoseItError(
-                "The account changed in the app or on another device since "
-                "the last sync, so the write was not sent (it would have "
-                "overwritten the newer state). The snapshot is refreshed "
-                "now — re-run the command.") from e
-        if holder.get("txid") not in acked:
-            raise LoseItError("The gateway did not acknowledge the write; "
-                              "nothing was verified as saved.")
+        def _attempt() -> bool:
+            try:
+                acked, _ = self._client.send_bundle(
+                    _build, token=self._store.sync_token())
+            except mobile.SyncConflictError as e:
+                self._store.refresh()
+                raise LoseItError(
+                    "The account changed in the app or on another device since "
+                    "the last sync, so the write was not sent (it would have "
+                    "overwritten the newer state). The snapshot is refreshed "
+                    "now — re-run the command.") from e
+            return holder.get("txid") in acked
+
+        self._store.refresh()
+        if not _attempt():
+            self._store.refresh(force_download=True)
+            if not _attempt():
+                raise LoseItError("The gateway did not acknowledge the write "
+                                  "(even after a resync and one retry); "
+                                  "nothing was verified as saved.")
         diary = self._diary(refresh=True)
         if verify(diary):
             return diary
