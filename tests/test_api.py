@@ -174,13 +174,98 @@ def test_log_items_partial_failure(api, backend, monkeypatch):
 
 # ── write verification & conflict handling (Dec 16, 2026 fix pass) ──
 
-def test_send_carries_the_snapshot_sync_token(api, backend):
+def _tracking_refresh(api, monkeypatch, events, heads):
+    """Wrap the store's refresh so each call is recorded in `events` and
+    leaves the meta at the next token from `heads` — standing in for a
+    delta pull (or full download) that lands on the server head."""
+    real_refresh = api._store.refresh
+
+    def refresh(force_download=False):
+        path = real_refresh(force_download=force_download)
+        token = next(heads)
+        api._store._write_meta(sync_token=token)
+        events.append(("refresh", force_download, token))
+        return path
+
+    monkeypatch.setattr(api._store, "refresh", refresh)
+
+
+def test_send_refreshes_then_carries_the_head_token(api, backend, monkeypatch):
+    """A write is based on the server head at send time, not on a
+    snapshot token the TTL cache may have let go stale."""
     _, gateway, ctx = backend
     api.get_daily_summary(ctx["today"])          # prime the snapshot + meta
-    api._store._write_meta(sync_token=424242)
+    api._store._write_meta(sync_token=424242)    # stale: the head moved on
+    events: list = []
+    _tracking_refresh(api, monkeypatch, events, iter([500001, 500002, 500003]))
+    real_send = gateway.send_bundle
+
+    def send(build, **kwargs):
+        events.append(("send", kwargs.get("token")))
+        return real_send(build, **kwargs)
+
+    monkeypatch.setattr(gateway, "send_bundle", send)
     api.log_food(EGG_ID, amount=1, unit="each", meal_type="lunch",
                  target_date=ctx["today"], pending=False)
-    assert gateway.sent_tokens[-1] == 424242
+    assert events[:2] == [("refresh", False, 500001), ("send", 500001)]
+    assert gateway.sent_tokens == [500001]
+
+
+def test_send_unacked_resyncs_and_retries_once(api, backend, monkeypatch):
+    """The gateway's silent drop (HTTP 200, our txid not acked): force a
+    full download, rebuild a fresh transaction, and retry with the
+    post-resync token — which then lands and verifies."""
+    _, gateway, ctx = backend
+    before = api.get_daily_summary(ctx["today"])["calories_consumed"]
+    events: list = []
+    _tracking_refresh(api, monkeypatch, events, iter([600001, 600002, 600003, 600004]))
+    real_send = gateway.send_bundle
+    txids = iter([1_900_000_001, 1_900_000_002])
+    real_new_tx = gateway.new_transaction
+    calls = {"n": 0}
+
+    def new_transaction(bundle, txid=None):
+        return real_new_tx(bundle, txid=next(txids))
+
+    def send(build, **kwargs):
+        calls["n"] += 1
+        events.append(("send", kwargs.get("token")))
+        if calls["n"] == 1:                      # dropped: nothing acked, nothing stored
+            from loseit.client import mobile as m
+            build(m.proto_classes()["request"]())
+            return [], 999
+        return real_send(build, **kwargs)
+
+    monkeypatch.setattr(gateway, "new_transaction", new_transaction)
+    monkeypatch.setattr(gateway, "send_bundle", send)
+    api.log_food(EGG_ID, amount=1, unit="each", meal_type="lunch",
+                 target_date=ctx["today"], pending=False)
+    assert events[:4] == [("refresh", False, 600001), ("send", 600001),
+                          ("refresh", True, 600002), ("send", 600002)]
+    assert gateway.sent_tokens == [600002]
+    assert [tx.transactionId for tx in gateway.bundles[-1].transactions] == [1_900_000_002]
+    assert api.get_daily_summary(ctx["today"])["calories_consumed"] == before + 70.0
+
+
+def test_send_unacked_twice_raises(api, backend, monkeypatch):
+    _, gateway, ctx = backend
+    before = api.get_daily_summary(ctx["today"])["calories_consumed"]
+    events: list = []
+    _tracking_refresh(api, monkeypatch, events, iter(range(700001, 700010)))
+
+    def dropping(build, **kwargs):
+        from loseit.client import mobile as m
+        events.append(("send", kwargs.get("token")))
+        build(m.proto_classes()["request"]())
+        return [], 999
+
+    monkeypatch.setattr(gateway, "send_bundle", dropping)
+    with pytest.raises(LoseItError, match="did not acknowledge the write"):
+        api.log_food(EGG_ID, amount=1, unit="each", meal_type="lunch",
+                     target_date=ctx["today"], pending=False)
+    assert [e for e in events if e[0] == "send"] == [("send", 700001), ("send", 700002)]
+    assert ("refresh", True, 700002) in events
+    assert api.get_daily_summary(ctx["today"])["calories_consumed"] == before
 
 
 def test_send_conflict_refreshes_and_refuses(api, backend, monkeypatch):
