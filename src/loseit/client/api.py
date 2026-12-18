@@ -13,12 +13,16 @@ Data notes:
   /me/profile overlay for recent days, and from the date itself (future
   days are pending) otherwise. The server's own counted total for a day
   is DailyLogEntries.FoodCalories; entry sums matched it on every
-  verified day.
+  verified day. The app displays that cached record rather than a live
+  sum, so every write bundle that changes a day's entries also carries
+  the day's DailyLogEntry with the recomputed total (see
+  _sync_daily_totals).
 - Snack slots live in EntityValues (FoodLogTypeExtra), not on the entry.
 """
 from __future__ import annotations
 
 import json
+import math
 import re
 from datetime import date, datetime, timedelta, timezone
 
@@ -1183,6 +1187,71 @@ class LoseItAPI:
                 c["fits"] = False
 
     # ── writing ──
+    def _sync_daily_totals(self, tx) -> None:
+        """Append a DailyLogEntry update to a write bundle for every
+        date whose FoodLogEntries the bundle changes.
+
+        The app does not sum entries live: it displays the cached
+        FoodCalories on the day's DailyLogEntries record, and only
+        recomputes it when an entry is saved in the app. A CLI write
+        that moved entries but not the record left the app showing a
+        stale total (seen live 2026-12-17). So each affected date gets
+        a DailyLogEntry in the SAME bundle: foodCalories = the counted
+        (non-pending) entry sum as it will stand after the write,
+        rounded to whole calories the way the app stores it, and every
+        other field carried verbatim from the day's current server
+        row. A date with no server row is skipped — the app creates
+        the row itself, so one is never fabricated here.
+
+        Runs per send attempt (inside _send's build), against a fresh
+        snapshot connection, so a resync-and-retry recomputes from the
+        refreshed state."""
+        entries = list(tx.foodLogEntries)
+        if not entries:
+            return
+        con = self._store.connect()
+        try:
+            diary = Diary(con)
+            before: dict[bytes, dict] = {}
+            affected: set[int] = set()
+            for entry in entries:
+                uid = bytes(entry.context.uniqueId)
+                row = diary.entry_row(uid)
+                if row is not None:
+                    before[uid] = row
+                    affected.add(int(row["Date"]))
+                affected.add(int(entry.context.date))
+            now = mobile.now_ms()
+            for day in sorted(affected):
+                daily = diary.daily_log(day)
+                if daily is None:
+                    continue
+                target = mobile.day_date(day)
+                state: dict[bytes, tuple[float, bool]] = {}
+                for row in diary.entry_rows(day):
+                    state[row["UniqueId"]] = (_row_calories(row),
+                                              self._is_pending(row, target))
+                for entry in entries:
+                    uid = bytes(entry.context.uniqueId)
+                    ctx = entry.context
+                    old = before.get(uid)
+                    if old is not None and int(old["Date"]) == day \
+                            and int(ctx.date) != day:
+                        state.pop(uid, None)   # the entry moved off this day
+                    if int(ctx.date) == day:
+                        if ctx.deleted:
+                            state.pop(uid, None)
+                        else:
+                            calories = float(entry.serving.nutrients.calories)
+                            state[uid] = (calories if calories >= 0 else 0.0,
+                                          bool(ctx.pending))
+                total = sum(cal for cal, pending in state.values() if not pending)
+                self._factory.fill_daily_log(
+                    tx.dailyLogEntries.add(), day=day, row=daily,
+                    food_calories=float(math.floor(total + 0.5)), now_ms=now)
+        finally:
+            con.close()
+
     def _send(self, build, verify) -> Diary:
         """Send one bundle (built by `build(tx, factory)`) and verify it
         against server state.
@@ -1217,6 +1286,7 @@ class LoseItAPI:
             tx = self._client.new_transaction(bundle)
             holder["txid"] = tx.transactionId
             build(tx)
+            self._sync_daily_totals(tx)
 
         def _attempt() -> bool:
             try:
