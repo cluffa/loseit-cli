@@ -16,7 +16,10 @@ loseit-mobile-api workspace). The phone apps talk to two hosts:
   ``context.locallyMigratedRecord`` always set, ``food.productName``
   always set, ``food.imagePath`` equal to ``imageName``, the nutrients
   ``values`` map populated, and ``foodCurationLevel`` / ``locale`` never
-  set. ``deleteByIds`` is NEVER constructed: all modern rows share the
+  set. A bundle that changes a day's food entries also carries that
+  day's DailyLogEntry with the recomputed counted total (the app
+  displays the cached record; it does not sum entries live).
+  ``deleteByIds`` is NEVER constructed: all modern rows share the
   legacy int id -1, so it deletes by that id across the whole table (the
   2026-12-16 incident). Deletes are single-object tombstones only.
 
@@ -1186,6 +1189,28 @@ class EntryFactory:
         ing.deleted = deleted
         ing.locallyMigratedRecord = False
         ing.lastUpdated = now_ms
+
+    def fill_daily_log(self, daily, *, day: int, row: dict,
+                       food_calories: float, now_ms: int) -> None:
+        """Fill a DailyLogEntry message — the cached per-day totals
+        record the app displays (it does not sum FoodLogEntries live).
+        Every field except foodCalories is carried verbatim from the
+        day's current server row (`row` is a DailyLogEntries snapshot
+        row: BudgetCalories, CurrentWeight, CurrentEER,
+        CurrentActivityLevel, ExerciseCalories); foodCalories is the
+        post-write counted total and lastUpdated is bumped — the same
+        recompute the app performs when an entry is saved in it. A day
+        with no server row gets no message at all (the caller skips it):
+        the app creates the row itself, so one is never fabricated."""
+        daily.date = int(day)
+        daily.goalsState.budgetCalories = float(row.get("BudgetCalories") or 0.0)
+        metrics = daily.goalsState.burnMetrics
+        metrics.weight = float(row.get("CurrentWeight") or 0.0)
+        metrics.eer = float(row.get("CurrentEER") or 0.0)
+        metrics.activityLevel = int(row.get("CurrentActivityLevel") or 0)
+        daily.foodCalories = float(food_calories)
+        daily.exerciseCalories = float(row.get("ExerciseCalories") or 0.0)
+        daily.lastUpdated = now_ms
 
     def fill_recorded_weight(self, w, *, day: int, weight: float,
                              now_ms: int, deleted: bool = False) -> None:

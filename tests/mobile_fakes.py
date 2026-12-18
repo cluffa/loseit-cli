@@ -42,8 +42,9 @@ CREATE TABLE CustomFoods (UniqueId BLOB PRIMARY KEY, Name TEXT, Visible INTEGER,
     Deleted INTEGER, EditingQuantity REAL, LastUpdated INTEGER);
 CREATE TABLE ExerciseLogEntries (UniqueId BLOB PRIMARY KEY, Date INTEGER, Deleted INTEGER,
     ExerciseName TEXT, CaloriesBurned REAL, Minutes REAL);
-CREATE TABLE DailyLogEntries (Date INTEGER PRIMARY KEY, BudgetCalories REAL,
-    CurrentEER REAL, FoodCalories REAL);
+CREATE TABLE DailyLogEntries (Date INTEGER PRIMARY KEY, CurrentWeight REAL,
+    CurrentEER REAL, CurrentActivityLevel INTEGER, BudgetCalories REAL,
+    FoodCalories REAL, ExerciseCalories REAL, LastUpdated INTEGER);
 CREATE TABLE Goals (Name TEXT, Value TEXT);
 CREATE TABLE RecordedWeights (UniqueId BLOB, Date INTEGER, Weight REAL, Deleted INTEGER);
 CREATE TABLE Recipes (UniqueId BLOB PRIMARY KEY, Name TEXT, Brand TEXT, ImageName TEXT,
@@ -131,8 +132,10 @@ def build_fixture_db(path: Path) -> dict:
     con.execute("INSERT INTO ExerciseLogEntries VALUES (?, ?, 4, 'Strength Training with Garmin', 150.0, 30.0)",
                 (_uid(52), day0))
     # Day rows, goals, weights
-    con.execute("INSERT INTO DailyLogEntries VALUES (?, 1672.28, 2422.28, 430.0)", (day0,))
-    con.execute("INSERT INTO DailyLogEntries VALUES (?, 1672.28, 2422.28, 230.0)", (day1,))
+    con.execute("INSERT INTO DailyLogEntries VALUES "
+                "(?, 216.6, 2422.28, 1, 1672.28, 430.0, 799.0, 1765000000000)", (day0,))
+    con.execute("INSERT INTO DailyLogEntries VALUES "
+                "(?, 216.6, 2422.28, 1, 1672.28, 230.0, 0.0, 1765000000000)", (day1,))
     con.execute("INSERT INTO Goals VALUES ('currentWeight', '216.6')")
     con.execute("INSERT INTO Goals VALUES ('goalWeight', '195.0')")
     con.execute("INSERT INTO RecordedWeights VALUES (?, ?, 216.6, 0)", (_uid(60), day0))
@@ -279,6 +282,16 @@ class FakeGateway:
                     (ing.uniqueId, ing.recipeUniqueId, ing.foodUniqueId, size.quantity,
                      size.measure.name, 1 if ing.deleted else 0,
                      *[values[c] for c in _NUT_COLS]))
+            for d in tx.dailyLogEntries:
+                goals = d.goalsState
+                metrics = goals.burnMetrics
+                con.execute(
+                    "INSERT OR REPLACE INTO DailyLogEntries (Date, CurrentWeight, "
+                    "CurrentEER, CurrentActivityLevel, BudgetCalories, FoodCalories, "
+                    "ExerciseCalories, LastUpdated) VALUES (?,?,?,?,?,?,?,?)",
+                    (d.date, metrics.weight, metrics.eer, int(metrics.activityLevel),
+                     goals.budgetCalories, d.foodCalories, d.exerciseCalories,
+                     d.lastUpdated))
             for w in tx.recordedWeights:
                 con.execute("DELETE FROM RecordedWeights WHERE Date=?", (w.date,))
                 if not w.deleted:
