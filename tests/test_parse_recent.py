@@ -4,7 +4,8 @@ from datetime import date
 
 import pytest
 
-from loseit.client.parse import default_meal, parse_date, parse_item, query_variants
+from loseit.client.parse import (default_meal, default_snack_slot, normalize_meal,
+                                 parse_date, parse_item, query_variants)
 from loseit.client.recent import RecentFoods, rank_search_results
 
 
@@ -14,6 +15,17 @@ from loseit.client.recent import RecentFoods, rank_search_results
     ("snack: 28 g cheez it", "cheez it", 28, "gram", "snacks"),
     ("morning-snack: apple", "apple", None, None, "morning-snacks"),
     ("Late-Snacks: 2 cookies", "cookies", 2, None, "late-snacks"),
+    ("early snacks: 1 banana", "banana", 1, None, "early-snacks"),
+    ("early snack: coffee", "coffee", None, None, "early-snacks"),
+    ("morning snacks: 2 eggs", "eggs", 2, None, "morning-snacks"),
+    ("morning snack: yogurt", "yogurt", None, None, "morning-snacks"),
+    ("afternoon snacks: 1 banana", "banana", 1, None, "afternoon-snacks"),
+    ("afternoon snack: 1 banana", "banana", 1, None, "afternoon-snacks"),
+    ("Afternoon  Snacks: 1 banana", "banana", 1, None, "afternoon-snacks"),
+    ("afternoon-snacks: 1 banana", "banana", 1, None, "afternoon-snacks"),
+    ("late snacks: 2 cookies", "cookies", 2, None, "late-snacks"),
+    ("late snack: popcorn", "popcorn", None, None, "late-snacks"),
+    ("Trader Joes: banana", "Trader Joes: banana", None, None, None),
     ("1 1/2 cups rice", "rice", 1.5, "cup", None),
     ("1/2 avocado", "avocado", 0.5, None, None),
     ("3 oz of salmon", "salmon", 3, "ounce", None),
@@ -73,6 +85,39 @@ def test_parse_date_rejects_garbage():
                                         (19, "dinner"), (23, "snacks")])
 def test_default_meal(hour, meal):
     assert default_meal(hour) == meal
+
+
+@pytest.mark.parametrize("hour, slot", [
+    (0, "late"), (3, "late"),
+    (4, "early"), (7, "early"),
+    (8, "morning"), (11, "morning"),
+    (12, "afternoon"), (15, "afternoon"), (18, "afternoon"),
+    (19, "late"), (21, "late"), (23, "late"),
+])
+def test_default_snack_slot(hour, slot):
+    assert default_snack_slot(hour) == slot
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("breakfast", "breakfast"),
+    ("LUNCH", "lunch"),
+    ("snack", "snacks"),
+    ("snacks", "snacks"),
+    ("early-snack", "early-snacks"),
+    ("early-snacks", "early-snacks"),
+    ("early snack", "early-snacks"),
+    ("early snacks", "early-snacks"),
+    ("morning snack", "morning-snacks"),
+    ("Morning Snacks", "morning-snacks"),
+    ("afternoon snack", "afternoon-snacks"),
+    ("afternoon  snacks", "afternoon-snacks"),
+    ("late snack", "late-snacks"),
+    ("late snacks", "late-snacks"),
+    ("brunch", None),
+    ("", None),
+])
+def test_normalize_meal(raw, expected):
+    assert normalize_meal(raw) == expected
 
 
 def _food(fid, name, category="", amount=1.0, unit="Serving", meal="breakfast", entry=None, brand=""):

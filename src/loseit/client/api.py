@@ -28,13 +28,14 @@ from datetime import date, datetime, timedelta, timezone
 
 from . import mobile
 from .mobile import Diary, EntryFactory, LoseItAuthError, LoseItError
-from .parse import Item, default_meal, normalize_words, query_variants
+from .parse import (Item, default_meal, default_snack_slot, normalize_meal,
+                    normalize_words, query_variants)
 from .recent import REFRESH_DAYS, RecentFoods, _match_score, _primary_match, rank_search_results
 from .session import SessionStore  # noqa: F401  (kept for legacy importers)
 
 __all__ = ["LoseItAPI", "LoseItError", "LoseItAuthError", "PartialLogError",
-           "MEALS", "MEAL_NAMES", "SNACK_SLOTS", "parse_meal", "default_pending",
-           "key_to_hex", "measure_name", "find_measure"]
+           "MEALS", "MEAL_NAMES", "SNACK_SLOTS", "parse_meal", "default_snack_slot",
+           "default_pending", "key_to_hex", "measure_name", "find_measure"]
 
 # Meal names in type order (FoodLogEntryContext.type): Breakfast 0,
 # Lunch 1, Dinner 2, Snacks 3.
@@ -79,13 +80,22 @@ class PartialLogError(RuntimeError):
 
 
 def parse_meal(meal: str) -> tuple[str, int | None]:
-    """"lunch" -> ("lunch", None); "morning-snacks" -> ("snacks", 1)."""
-    if meal in MEALS:
-        return meal, None
-    slot = meal.removesuffix("-snacks")
-    if meal.endswith("-snacks") and slot in SNACK_SLOTS:
-        return "snacks", SNACK_SLOTS.index(slot)
-    raise ValueError(f"Meal must be one of {', '.join(MEAL_NAMES)}")
+    """"lunch" -> ("lunch", None); "morning-snacks" / "morning snacks" -> ("snacks", 1)."""
+    canonical = normalize_meal(meal)
+    if canonical is None:
+        raise ValueError(f"Meal must be one of {', '.join(MEAL_NAMES)}")
+    if canonical in MEALS:
+        return canonical, None
+    slot = canonical.removesuffix("-snacks")
+    return "snacks", SNACK_SLOTS.index(slot)
+
+
+def _resolve_write_meal(meal: str) -> tuple[str, int | None]:
+    """Parse a meal for writing; plain 'snacks' gets the local time-of-day slot."""
+    base, slot = parse_meal(meal)
+    if base == "snacks" and slot is None:
+        slot = SNACK_SLOTS.index(default_snack_slot())
+    return base, slot
 
 
 def default_pending(day: date) -> bool:
@@ -1357,7 +1367,8 @@ class LoseItAPI:
     def _plan(self, food_id: str, amount: float | None, unit: str | None,
               servings: float | None, meal: str) -> dict:
         """Resolve everything needed to log a food, without writing."""
-        parse_meal(meal)
+        base, slot = _resolve_write_meal(meal)
+        resolved_meal = f"{SNACK_SLOTS[slot]}-snacks" if slot is not None else base
         food = self._food_model(food_id)
         sized, note = self._serving_for(food, amount, unit, servings)
         if sized["calories"] is None:
@@ -1366,12 +1377,12 @@ class LoseItAPI:
         if sized["calories"] > LARGE_ENTRY_CALORIES:
             notes.append(f"unusually large: {sized['calories']:g} cal for "
                          f"{sized['quantity']:g} {sized['measure_name']}; check the amount")
-        return {"food_id": food_id, "food": food, "sized": sized, "meal": meal,
+        return {"food_id": food_id, "food": food, "sized": sized, "meal": resolved_meal,
                 "calories": round(sized["calories"], 1), "notes": notes}
 
     def _commit(self, plan: dict, target_date: date, pending: bool = False) -> dict:
         food, sized = plan["food"], plan["sized"]
-        meal_base, slot = parse_meal(plan["meal"])
+        meal_base, slot = _resolve_write_meal(plan["meal"])
         day = mobile.day_number(target_date)
         diary = self._diary()
         order = max((r["EntryOrder"] for r in diary.entry_rows(day)
@@ -1403,7 +1414,11 @@ class LoseItAPI:
 
         def verify(d: Diary) -> bool:
             row = d.entry_row(entry_uid)
-            return bool(row) and not row["Deleted"] and row["Date"] == day
+            if not row or row["Deleted"] or row["Date"] != day:
+                return False
+            if slot is not None and row.get("extra") != slot:
+                return False
+            return True
 
         diary = self._send(build, verify)
         row = diary.entry_row(entry_uid)
@@ -1612,8 +1627,12 @@ class LoseItAPI:
             overrides["MealType"] = MEALS.index(base)
             if slot is not None:
                 slot_entity = (slot, False)
+            elif base == "snacks" and _meal_of(row)[1] is None:
+                slot_entity = (SNACK_SLOTS.index(default_snack_slot()), False)
             elif _meal_of(row)[0] == "snacks" and base != "snacks":
-                slot_entity = (row.get("extra") or 3, True)   # leaving snacks: drop the slot
+                cur_extra = row.get("extra")
+                if cur_extra is not None:
+                    slot_entity = (cur_extra, True)   # leaving snacks: drop the slot
         pending = self._is_pending(row, target_day)
         now = mobile.now_ms()
 
@@ -1650,6 +1669,13 @@ class LoseItAPI:
                     return False
             for key in ("MeasureId", "MeasureName", "MealType", "Date"):
                 if key in overrides and new_row.get(key) != overrides[key]:
+                    return False
+            if slot_entity is not None:
+                want_slot, want_deleted = slot_entity
+                if want_deleted:
+                    if new_row.get("extra") is not None:
+                        return False
+                elif new_row.get("extra") != want_slot:
                     return False
             return True
 
@@ -1764,7 +1790,7 @@ class LoseItAPI:
                 raise LoseItError("An entry's food is not in your foods list, "
                                   "so the copy can't be built.")
             meal_name = to_meal or _meal_name(row)
-            base, slot = parse_meal(meal_name)
+            base, slot = _resolve_write_meal(meal_name)
             plans.append((row, food, base, slot, mobile.new_entry_uid()))
 
         def build(tx):

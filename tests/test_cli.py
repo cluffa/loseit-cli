@@ -233,8 +233,80 @@ class TestCompletion:
     def test_dates_and_meals(self, recents):
         assert self.complete(["status", "--date"], "yes") == ["yesterday"]
         assert self.complete(["log", "--meal"], "d") == ["dinner"]
+        assert self.complete(["edit", "--meal"], "af") == ["afternoon-snacks"]
 
     def test_completion_script(self, runner):
         from loseit.cli.main import main
         out = runner.invoke(main, ["completion", "zsh"]).output
         assert "compinit" in out and "_LOSEIT_COMPLETE" in out
+
+
+class TestSnackSlotCLI:
+    @pytest.mark.parametrize("meal_arg, expected", [
+        ("afternoon snacks", "afternoon-snacks"),
+        ("afternoon snack", "afternoon-snacks"),
+        ("afternoon-snacks", "afternoon-snacks"),
+        ("afternoon-snack", "afternoon-snacks"),
+        ("Early Snacks", "early-snacks"),
+        ("morning snack", "morning-snacks"),
+        ("late snacks", "late-snacks"),
+        ("snack", "snacks"),
+        ("snacks", "snacks"),
+    ])
+    def test_edit_meal_accepts_all_snack_phrasings(self, runner, monkeypatch, meal_arg, expected):
+        import loseit.client.api as api_mod
+        from loseit.cli.main import main
+
+        seen = {}
+
+        class Stub:
+            def edit_entry(self, entry, target_date, **kwargs):
+                seen["meal"] = kwargs["meal"]
+                return {
+                    "updated": {"entry_id": "0123456789abcdef", "name": "Banana",
+                                "amount": 1.0, "unit": "Each", "calories": 105.0,
+                                "meal": "snacks", "snack_slot": "afternoon",
+                                "date": target_date.isoformat()},
+                    "day": {"date": target_date.isoformat(), "calories_consumed": 105.0,
+                            "calorie_budget": 2000.0, "exercise_calories": 0.0,
+                            "calories_remaining": 1895.0},
+                }
+
+        monkeypatch.setattr(api_mod, "LoseItAPI", Stub)
+        result = runner.invoke(main, ["edit", "banana", "--meal", meal_arg])
+        assert result.exit_code == 0, result.output
+        assert seen["meal"] == expected
+
+    def test_edit_meal_rejects_invalid_meal(self, runner):
+        from loseit.cli.main import main
+
+        result = runner.invoke(main, ["edit", "banana", "--meal", "brunch"])
+        assert result.exit_code == 2
+        assert "brunch" in result.output
+
+    def test_log_space_prefix_and_meal_option(self, runner, monkeypatch):
+        import loseit.client.api as api_mod
+        from loseit.cli.main import main
+
+        seen = {}
+
+        class Stub:
+            def log_items(self, items, meal, target_date, pending):
+                seen["items"] = items
+                seen["meal"] = meal
+                return {
+                    "logged": [{"entry_id": "0123456789abcdef", "name": "Banana",
+                                "amount": 1.0, "unit": "Each", "calories": 105.0,
+                                "meal": "snacks", "snack_slot": "afternoon",
+                                "matched_by": "recent"}],
+                    "day": {"date": target_date.isoformat(), "calories_consumed": 105.0,
+                            "calorie_budget": 2000.0, "exercise_calories": 0.0,
+                            "calories_remaining": 1895.0},
+                }
+
+        monkeypatch.setattr(api_mod, "LoseItAPI", Stub)
+        result = runner.invoke(main, ["log", "afternoon snacks: 1 banana", "--meal", "morning snacks"])
+        assert result.exit_code == 0, result.output
+        assert seen["items"][0].meal == "afternoon-snacks"
+        assert seen["items"][0].query == "banana"
+        assert seen["meal"] == "morning-snacks"

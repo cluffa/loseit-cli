@@ -239,7 +239,10 @@ class FakeGateway:
                     f"INSERT OR REPLACE INTO FoodLogEntries ({', '.join(cols)}) "
                     f"VALUES ({', '.join('?' * len(cols))})", [row[c] for c in cols])
             for entity in tx.entityValues:
-                con.execute("INSERT OR REPLACE INTO EntityValues (EntityId, EntityType, "
+                con.execute(
+                    "DELETE FROM EntityValues WHERE EntityId=? AND EntityType=? AND Name=?",
+                    (entity.entityId, entity.entityType, entity.name))
+                con.execute("INSERT INTO EntityValues (EntityId, EntityType, "
                             "Name, Value, Deleted, LastUpdated) VALUES (?,?,?,?,?,?)",
                             (entity.entityId, entity.entityType, entity.name, entity.value,
                              1 if entity.deleted else 0, entity.lastUpdated))

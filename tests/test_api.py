@@ -309,6 +309,55 @@ def test_log_snack_slot(api, backend):
     assert slots[result["entry_id"]] == "afternoon"
 
 
+@pytest.mark.parametrize("slot_name, slot_idx", [
+    ("early", 0), ("morning", 1), ("afternoon", 2), ("late", 3),
+])
+def test_log_plain_snacks_assigns_time_of_day_slot(api, backend, monkeypatch, slot_name, slot_idx):
+    import loseit.client.api as api_mod
+    from loseit.client.parse import parse_item
+
+    _, gateway, ctx = backend
+    monkeypatch.setattr(api_mod, "default_snack_slot", lambda hour=None: slot_name)
+
+    plans = api.plan_items([parse_item("snacks: 1 egg")], meal=None, target_date=ctx["today"])
+    assert plans[0]["meal"] == f"{slot_name}-snacks"
+
+    out = api.log_items([parse_item("snacks: 1 egg")], meal=None, target_date=ctx["today"],
+                        pending=False)
+    entry = out["logged"][0]
+    assert entry["meal"] == "snacks"
+    assert entry["snack_slot"] == slot_name
+
+    tx = gateway.bundles[-1].transactions[0]
+    slot_evs = [ev for ev in tx.entityValues if ev.name == "FoodLogTypeExtra"]
+    assert len(slot_evs) == 1
+    assert slot_evs[0].value == str(slot_idx)
+    assert slot_evs[0].deleted is False
+
+    s = api.get_daily_summary(ctx["today"])
+    slots = {f["entry_id"]: f["snack_slot"] for f in s["foods"] if f["meal"] == "snacks"}
+    assert slots[entry["entry_id"]] == slot_name
+
+
+@pytest.mark.parametrize("prefix, expected_slot", [
+    ("early snacks: 1 egg", "early"),
+    ("morning snack: 1 egg", "morning"),
+    ("afternoon snacks: 1 egg", "afternoon"),
+    ("late snack: 1 egg", "late"),
+])
+def test_log_space_snack_prefix(api, backend, prefix, expected_slot):
+    from loseit.client.parse import parse_item
+
+    _, _, ctx = backend
+    out = api.log_items([parse_item(prefix)], meal=None, target_date=ctx["today"], pending=False)
+    entry = out["logged"][0]
+    assert entry["meal"] == "snacks"
+    assert entry["snack_slot"] == expected_slot
+    s = api.get_daily_summary(ctx["today"])
+    slots = {f["entry_id"]: f["snack_slot"] for f in s["foods"] if f["meal"] == "snacks"}
+    assert slots[entry["entry_id"]] == expected_slot
+
+
 # ── edit / delete / copy ──
 
 def test_edit_amount(api, backend):
@@ -349,6 +398,84 @@ def test_edit_meal_drops_snack_slot(api, backend):
     out = api.edit_entry(snack_id, ctx["today"], meal="breakfast")
     assert out["updated"]["meal"] == "breakfast"
     assert out["updated"]["snack_slot"] is None
+
+
+@pytest.mark.parametrize("meal_arg, expected_slot", [
+    ("early snacks", "early"),
+    ("morning snack", "morning"),
+    ("afternoon snacks", "afternoon"),
+    ("afternoon-snacks", "afternoon"),
+    ("late-snack", "late"),
+])
+def test_edit_meal_into_named_snack_slot(api, backend, meal_arg, expected_slot):
+    _, _, ctx = backend
+    egg_id = ctx["ids"]["egg"].hex()
+    out = api.edit_entry(egg_id, ctx["today"], meal=meal_arg)
+    assert out["updated"]["meal"] == "snacks"
+    assert out["updated"]["snack_slot"] == expected_slot
+    s = api.get_daily_summary(ctx["today"])
+    by_id = {f["entry_id"]: f for f in s["foods"]}
+    assert by_id[egg_id]["meal"] == "snacks"
+    assert by_id[egg_id]["snack_slot"] == expected_slot
+
+
+def test_edit_meal_switches_snack_slot_and_drops_early_slot(api, backend):
+    _, _, ctx = backend
+    snack_id = ctx["ids"]["snack_egg"].hex()
+    # morning (1) -> early (0) using space form
+    out = api.edit_entry(snack_id, ctx["today"], meal="early snacks")
+    assert out["updated"]["meal"] == "snacks"
+    assert out["updated"]["snack_slot"] == "early"
+    # early (0) -> breakfast must drop slot 0 (not misread 0 as falsy)
+    out = api.edit_entry(snack_id, ctx["today"], meal="breakfast")
+    assert out["updated"]["meal"] == "breakfast"
+    assert out["updated"]["snack_slot"] is None
+
+
+def test_edit_meal_to_plain_snacks_assigns_slot_for_non_snack_and_keeps_existing(api, backend, monkeypatch):
+    import loseit.client.api as api_mod
+
+    _, _, ctx = backend
+    monkeypatch.setattr(api_mod, "default_snack_slot", lambda hour=None: "afternoon")
+
+    # Non-snack moved to plain "snacks" gets the time-of-day slot
+    egg_id = ctx["ids"]["egg"].hex()
+    out = api.edit_entry(egg_id, ctx["today"], meal="snacks")
+    assert out["updated"]["meal"] == "snacks"
+    assert out["updated"]["snack_slot"] == "afternoon"
+
+    # Existing morning snack edited with plain "snacks" keeps its morning slot
+    snack_id = ctx["ids"]["snack_egg"].hex()
+    out = api.edit_entry(snack_id, ctx["today"], meal="snacks")
+    assert out["updated"]["meal"] == "snacks"
+    assert out["updated"]["snack_slot"] == "morning"
+
+
+def test_copy_and_delete_accept_space_snack_slots(api, backend, monkeypatch):
+    import loseit.client.api as api_mod
+
+    _, _, ctx = backend
+    monkeypatch.setattr(api_mod, "default_snack_slot", lambda hour=None: "late")
+    yesterday = ctx["today"] - timedelta(days=1)
+
+    # Copy into space-form slot
+    out = api.copy_entries(yesterday, ctx["today"], to_meal="afternoon snacks")
+    assert out["copied"][0]["meal"] == "snacks"
+    assert out["copied"][0]["snack_slot"] == "afternoon"
+
+    # Copy into plain snacks gets time-of-day slot
+    out_plain = api.copy_entries(yesterday, ctx["today"], to_meal="snacks")
+    assert out_plain["copied"][0]["meal"] == "snacks"
+    assert out_plain["copied"][0]["snack_slot"] == "late"
+
+    # Delete filtering by space-form slot only deletes that slot
+    deleted = api.delete_entries(ctx["today"], all_entries=True, meal="afternoon snacks")
+    assert len(deleted["deleted"]) == 1
+    assert deleted["deleted"][0]["snack_slot"] == "afternoon"
+
+    # Delete filtering by plain "snacks" still matches all remaining snack slots
+    deleted_all = api.delete_entries(ctx["today"], all_entries=True, meal="snacks")
+    assert {d["snack_slot"] for d in deleted_all["deleted"]} == {"morning", "late"}
 
 
 def test_edit_swap_food(api, backend):
@@ -465,7 +592,14 @@ def test_weight_history(api):
 
 def test_meal_parsing():
     assert parse_meal("lunch") == ("lunch", None)
+    assert parse_meal("snack") == ("snacks", None)
+    assert parse_meal("snacks") == ("snacks", None)
     assert parse_meal("morning-snacks") == ("snacks", 1)
+    assert parse_meal("morning-snack") == ("snacks", 1)
+    assert parse_meal("morning snacks") == ("snacks", 1)
+    assert parse_meal("Afternoon Snack") == ("snacks", 2)
+    assert parse_meal("early snacks") == ("snacks", 0)
+    assert parse_meal("late snacks") == ("snacks", 3)
     with pytest.raises(ValueError):
         parse_meal("brunch")
     assert default_pending(date.today() + timedelta(days=1)) is True
