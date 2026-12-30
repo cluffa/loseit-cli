@@ -3,13 +3,25 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from fractions import Fraction
 
 MEAL_WORDS = {"breakfast": "breakfast", "lunch": "lunch", "dinner": "dinner",
               "snack": "snacks", "snacks": "snacks"}
 for _slot in ("early", "morning", "afternoon", "late"):
-    MEAL_WORDS[f"{_slot}-snack"] = MEAL_WORDS[f"{_slot}-snacks"] = f"{_slot}-snacks"
+    for _sep in ("-", " "):
+        MEAL_WORDS[f"{_slot}{_sep}snack"] = MEAL_WORDS[f"{_slot}{_sep}snacks"] = f"{_slot}-snacks"
+
+
+def normalize_meal(text: str) -> str | None:
+    """Canonical meal name for any accepted spelling, or None if unknown.
+
+    Accepts main meals, plain "snack"/"snacks", and all four snack slots in
+    both hyphenated and space-separated forms (singular or plural, any case):
+      "afternoon snacks" / "Afternoon Snack" / "afternoon-snacks" -> "afternoon-snacks"
+    """
+    key = re.sub(r"\s+", " ", text.strip().lower())
+    return MEAL_WORDS.get(key)
 
 # Unit words accepted in item text -> canonical unit name (see api.find_measure)
 UNIT_WORDS = {
@@ -108,9 +120,11 @@ def _parse_item(text: str) -> Item:
     """
     s = text.strip()
     meal = None
-    m = re.match(r"^([\w-]+)\s*:\s*(.+)$", s)
-    if m and m.group(1).lower() in MEAL_WORDS:
-        meal, s = MEAL_WORDS[m.group(1).lower()], m.group(2).strip()
+    m = re.match(r"^([\w-]+(?:\s+[\w-]+)?)\s*:\s*(.+)$", s)
+    if m:
+        parsed_meal = normalize_meal(m.group(1))
+        if parsed_meal is not None:
+            meal, s = parsed_meal, m.group(2).strip()
     if not s:
         raise ValueError(f"Nothing to log in {text!r}")
 
@@ -174,6 +188,26 @@ def default_meal(hour: int) -> str:
     if 17 <= hour < 21:
         return "dinner"
     return "snacks"
+
+
+def default_snack_slot(hour: int | None = None) -> str:
+    """Snack slot for the local time of day: early, morning, afternoon, or late.
+
+    Maps local hour (0-23) to Lose It!'s four snack categories in diary order:
+      04:00-07:59 -> early      (before breakfast)
+      08:00-11:59 -> morning    (between breakfast and lunch)
+      12:00-18:59 -> afternoon  (between lunch and dinner)
+      19:00-03:59 -> late       (after dinner / late night)
+    """
+    if hour is None:
+        hour = datetime.now().hour
+    if 4 <= hour < 8:
+        return "early"
+    if 8 <= hour < 12:
+        return "morning"
+    if 12 <= hour < 19:
+        return "afternoon"
+    return "late"
 
 
 def normalize_words(text: str) -> list[str]:

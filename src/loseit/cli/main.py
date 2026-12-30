@@ -31,8 +31,9 @@ Quick reference (JSON output when piped; dates: today|yesterday|tomorrow|±N|YYY
       ITEM = "[meal:] [amount][unit] food [~CAL cal]", e.g. "lunch: 150g chicken breast",
       "2 eggs", "bagel" (no amount = what you logged last time), a food id (prefix ok),
       or "1 can cola ~140cal" (picks the match closest to 140 cal)
-      meals: breakfast, lunch, dinner, snacks, or a snack slot: early-snacks,
-      morning-snacks, afternoon-snacks, late-snacks
+      meals: breakfast, lunch, dinner, snacks (auto-slotted by time of day for
+      today), or a snack slot: early-snacks, morning-snacks, afternoon-snacks,
+      late-snacks (space and singular forms like "afternoon snacks" work too)
   loseit edit ENTRY [--amount N --unit U | --servings N] [--meal M] [--move-to D]
                     [--food "FOOD"]        --food swaps the food, keeping meal and amount
   loseit delete ENTRY... | --all [--meal M]   [--date D]
@@ -210,15 +211,39 @@ def _date(value):
 
 
 SNACK_SLOT_MEALS = [f"{slot}-snacks" for slot in ("early", "morning", "afternoon", "late")]
-MEAL_CHOICE = click.Choice(["breakfast", "lunch", "dinner", "snack", "snacks", *SNACK_SLOT_MEALS],
-                           case_sensitive=False)
+
+
+class MealParamType(click.ParamType):
+    name = "meal"
+    choices = ["breakfast", "lunch", "dinner", "snacks", *SNACK_SLOT_MEALS]
+
+    def convert(self, value, param, ctx):
+        if value is None:
+            return None
+        from loseit.client.parse import normalize_meal
+        canonical = normalize_meal(value)
+        if canonical is not None:
+            return canonical
+        self.fail(
+            f"{value!r} is not one of {', '.join(self.choices)} "
+            "(space and singular snack forms also accepted).",
+            param, ctx,
+        )
+
+    def shell_complete(self, ctx, param, incomplete):
+        from click.shell_completion import CompletionItem
+        inc = incomplete.lower()
+        return [CompletionItem(c) for c in self.choices if c.startswith(inc)]
+
+
+MEAL_CHOICE = MealParamType()
 
 
 def _meal(value):
     if value is None:
         return None
-    value = value.lower()
-    return value + "s" if value.endswith("snack") else value
+    from loseit.client.parse import normalize_meal
+    return normalize_meal(value) or value.lower()
 
 
 def _where(e: dict) -> str:
