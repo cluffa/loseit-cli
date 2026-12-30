@@ -90,10 +90,11 @@ def parse_meal(meal: str) -> tuple[str, int | None]:
     return "snacks", SNACK_SLOTS.index(slot)
 
 
-def _resolve_write_meal(meal: str) -> tuple[str, int | None]:
-    """Parse a meal for writing; plain 'snacks' gets the local time-of-day slot."""
+def _resolve_write_meal(meal: str, target_date: date) -> tuple[str, int | None]:
+    """Parse a meal for writing; plain 'snacks' gets the local time-of-day
+    slot only when target_date is today (past/future dates stay slotless)."""
     base, slot = parse_meal(meal)
-    if base == "snacks" and slot is None:
+    if base == "snacks" and slot is None and target_date == date.today():
         slot = SNACK_SLOTS.index(default_snack_slot())
     return base, slot
 
@@ -1365,9 +1366,10 @@ class LoseItAPI:
         return self.get_food(food_uid.hex())
 
     def _plan(self, food_id: str, amount: float | None, unit: str | None,
-              servings: float | None, meal: str) -> dict:
+              servings: float | None, meal: str, target_date: date | None = None) -> dict:
         """Resolve everything needed to log a food, without writing."""
-        base, slot = _resolve_write_meal(meal)
+        day = target_date or date.today()
+        base, slot = _resolve_write_meal(meal, day)
         resolved_meal = f"{SNACK_SLOTS[slot]}-snacks" if slot is not None else base
         food = self._food_model(food_id)
         sized, note = self._serving_for(food, amount, unit, servings)
@@ -1382,7 +1384,7 @@ class LoseItAPI:
 
     def _commit(self, plan: dict, target_date: date, pending: bool = False) -> dict:
         food, sized = plan["food"], plan["sized"]
-        meal_base, slot = _resolve_write_meal(plan["meal"])
+        meal_base, slot = _resolve_write_meal(plan["meal"], target_date)
         day = mobile.day_number(target_date)
         diary = self._diary()
         order = max((r["EntryOrder"] for r in diary.entry_rows(day)
@@ -1444,8 +1446,9 @@ class LoseItAPI:
     def log_food(self, food_id: str, amount: float | None = None, unit: str | None = None,
                  servings: float | None = None, meal_type: str = "breakfast",
                  target_date: date | None = None, pending: bool | None = None) -> dict:
-        plan = self._plan(self.resolve_food_id(food_id), amount, unit, servings, meal_type)
         day = target_date or date.today()
+        plan = self._plan(self.resolve_food_id(food_id), amount, unit, servings, meal_type,
+                          target_date=day)
         return self._commit(plan, day, default_pending(day) if pending is None else pending)
 
     def plan_items(self, items: list[Item], meal: str | None, target_date: date) -> list[dict]:
@@ -1463,7 +1466,7 @@ class LoseItAPI:
                               if r["food_id"] == choice["food_id"]), None)
                 item_meal = usual["last_meal"] if usual else "snacks"
             plan = self._plan(choice["food_id"], *_size_args(choice["amount"], choice["unit"]),
-                              item_meal)
+                              item_meal, target_date=target_date)
             if choice.get("warning"):
                 plan["notes"].append(choice["warning"])
             plan.update(input=item.raw or item.query, matched_by=choice["source"],
@@ -1628,7 +1631,9 @@ class LoseItAPI:
             if slot is not None:
                 slot_entity = (slot, False)
             elif base == "snacks" and _meal_of(row)[1] is None:
-                slot_entity = (SNACK_SLOTS.index(default_snack_slot()), False)
+                _, auto_slot = _resolve_write_meal(meal, target_day)
+                if auto_slot is not None:
+                    slot_entity = (auto_slot, False)
             elif _meal_of(row)[0] == "snacks" and base != "snacks":
                 cur_extra = row.get("extra")
                 if cur_extra is not None:
@@ -1790,7 +1795,7 @@ class LoseItAPI:
                 raise LoseItError("An entry's food is not in your foods list, "
                                   "so the copy can't be built.")
             meal_name = to_meal or _meal_name(row)
-            base, slot = _resolve_write_meal(meal_name)
+            base, slot = _resolve_write_meal(meal_name, to_date)
             plans.append((row, food, base, slot, mobile.new_entry_uid()))
 
         def build(tx):

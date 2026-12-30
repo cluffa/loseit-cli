@@ -31,9 +31,9 @@ Quick reference (JSON output when piped; dates: today|yesterday|tomorrow|±N|YYY
       ITEM = "[meal:] [amount][unit] food [~CAL cal]", e.g. "lunch: 150g chicken breast",
       "2 eggs", "bagel" (no amount = what you logged last time), a food id (prefix ok),
       or "1 can cola ~140cal" (picks the match closest to 140 cal)
-      meals: breakfast, lunch, dinner, snacks (auto-slotted by time of day), or
-      a snack slot: early-snacks, morning-snacks, afternoon-snacks, late-snacks
-      (space and singular forms like "afternoon snacks" / "afternoon snack" work too)
+      meals: breakfast, lunch, dinner, snacks (auto-slotted by time of day for
+      today), or a snack slot: early-snacks, morning-snacks, afternoon-snacks,
+      late-snacks (space and singular forms like "afternoon snacks" work too)
   loseit edit ENTRY [--amount N --unit U | --servings N] [--meal M] [--move-to D]
                     [--food "FOOD"]        --food swaps the food, keeping meal and amount
   loseit delete ENTRY... | --all [--meal M]   [--date D]

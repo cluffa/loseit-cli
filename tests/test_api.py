@@ -339,6 +339,40 @@ def test_log_plain_snacks_assigns_time_of_day_slot(api, backend, monkeypatch, sl
     assert slots[entry["entry_id"]] == slot_name
 
 
+@pytest.mark.parametrize("day_offset", [-1, 1])
+def test_log_plain_snacks_non_today_leaves_slotless(api, backend, monkeypatch, day_offset):
+    import loseit.client.api as api_mod
+    from loseit.client.parse import parse_item
+
+    _, gateway, ctx = backend
+    monkeypatch.setattr(api_mod, "default_snack_slot", lambda hour=None: "late")
+    other_day = ctx["today"] + timedelta(days=day_offset)
+
+    # plan_items / log_items with plain snacks on yesterday or tomorrow: no auto-slot
+    plans = api.plan_items([parse_item("snacks: 1 egg")], meal=None, target_date=other_day)
+    assert plans[0]["meal"] == "snacks"
+
+    out = api.log_items([parse_item("snacks: 1 egg")], meal=None, target_date=other_day,
+                        pending=False)
+    entry = out["logged"][0]
+    assert entry["meal"] == "snacks"
+    assert entry["snack_slot"] is None
+    tx = gateway.bundles[-1].transactions[0]
+    assert [ev for ev in tx.entityValues if ev.name == "FoodLogTypeExtra"] == []
+
+    # log_food directly with plain snacks on non-today: also no auto-slot
+    direct = api.log_food(EGG_ID, amount=1, unit="each", meal_type="snacks",
+                          target_date=other_day, pending=False)
+    assert direct["meal"] == "snacks"
+    assert direct["snack_slot"] is None
+
+    # Explicit slot on yesterday/tomorrow still writes the requested slot
+    explicit = api.log_items([parse_item("morning snacks: 1 egg")], meal=None,
+                             target_date=other_day, pending=False)
+    assert explicit["logged"][0]["meal"] == "snacks"
+    assert explicit["logged"][0]["snack_slot"] == "morning"
+
+
 @pytest.mark.parametrize("prefix, expected_slot", [
     ("early snacks: 1 egg", "early"),
     ("morning snack: 1 egg", "morning"),
@@ -451,6 +485,36 @@ def test_edit_meal_to_plain_snacks_assigns_slot_for_non_snack_and_keeps_existing
     assert out["updated"]["snack_slot"] == "morning"
 
 
+def test_edit_meal_plain_snacks_non_today_leaves_slotless(api, backend, monkeypatch):
+    import loseit.client.api as api_mod
+
+    _, _, ctx = backend
+    monkeypatch.setattr(api_mod, "default_snack_slot", lambda hour=None: "late")
+    yesterday = ctx["today"] - timedelta(days=1)
+
+    # Yesterday's entry edited to plain "snacks" stays slotless
+    bagel_id = ctx["ids"]["bagel"].hex()
+    out = api.edit_entry(bagel_id, yesterday, meal="snacks")
+    assert out["updated"]["meal"] == "snacks"
+    assert out["updated"]["snack_slot"] is None
+
+    # Explicit slot on yesterday still works
+    out = api.edit_entry(bagel_id, yesterday, meal="morning snacks")
+    assert out["updated"]["meal"] == "snacks"
+    assert out["updated"]["snack_slot"] == "morning"
+
+    # Today's entry moved to yesterday with plain "snacks" stays slotless
+    egg_id = ctx["ids"]["egg"].hex()
+    out = api.edit_entry(egg_id, ctx["today"], meal="snacks", move_to=yesterday)
+    assert out["updated"]["meal"] == "snacks"
+    assert out["updated"]["snack_slot"] is None
+
+    # Yesterday's slotless entry moved to today with plain "snacks" auto-slots
+    out = api.edit_entry(egg_id, yesterday, meal="snacks", move_to=ctx["today"])
+    assert out["updated"]["meal"] == "snacks"
+    assert out["updated"]["snack_slot"] == "late"
+
+
 def test_copy_and_delete_accept_space_snack_slots(api, backend, monkeypatch):
     import loseit.client.api as api_mod
 
@@ -476,6 +540,26 @@ def test_copy_and_delete_accept_space_snack_slots(api, backend, monkeypatch):
     # Delete filtering by plain "snacks" still matches all remaining snack slots
     deleted_all = api.delete_entries(ctx["today"], all_entries=True, meal="snacks")
     assert {d["snack_slot"] for d in deleted_all["deleted"]} == {"morning", "late"}
+
+
+@pytest.mark.parametrize("day_offset", [-1, 1])
+def test_copy_plain_snacks_non_today_leaves_slotless(api, backend, monkeypatch, day_offset):
+    import loseit.client.api as api_mod
+
+    _, _, ctx = backend
+    monkeypatch.setattr(api_mod, "default_snack_slot", lambda hour=None: "late")
+    other_day = ctx["today"] + timedelta(days=day_offset)
+
+    # Copy to yesterday/tomorrow with plain "snacks" stays slotless
+    out = api.copy_entries(ctx["today"], other_day, meal="lunch", to_meal="snacks")
+    assert out["copied"][0]["meal"] == "snacks"
+    assert out["copied"][0]["snack_slot"] is None
+
+    # Copy to yesterday/tomorrow with explicit slot sets that slot
+    out_explicit = api.copy_entries(ctx["today"], other_day, meal="lunch",
+                                    to_meal="morning snacks")
+    assert out_explicit["copied"][0]["meal"] == "snacks"
+    assert out_explicit["copied"][0]["snack_slot"] == "morning"
 
 
 def test_edit_swap_food(api, backend):
